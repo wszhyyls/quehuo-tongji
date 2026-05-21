@@ -1,6 +1,6 @@
 # 版本升级记录 (CHANGELOG)
 
-> 适用版本：v3.18.6 | 更新日期：2026-05-20
+> 适用版本：v3.18.7 | 更新日期：2026-05-21
 
 ---
 
@@ -998,6 +998,83 @@ GitHub Actions 中的 `wrangler deploy supabase/functions/...` 命令无法正�
 
 ---
 
+## v3.18.7 — 登录页重大修复 + 设备授权增强 + 缓存优化
+
+**部署日期：2026-05-21**
+
+### 🐛 Bug 修复
+
+#### 1. 登录页 JS 语法错误导致全部功能失效（致命）
+
+**问题描述**：门店/员工登录页面账号无法选择、模式切换按钮无效、密码框无响应。
+
+**根因**：`utils.js` 第 7 行已声明 `var SUPABASE_URL`，`login.html` 第 137 行又用 `const SUPABASE_URL` 重复声明，导致 `SyntaxError: Identifier 'SUPABASE_URL' has already been declared`，**整个 JS 脚本中断**，所有功能完全失效。
+
+**修复**：移除 `login.html` 中重复的 `SUPABASE_URL` / `SUPABASE_ANON_KEY` 声明，改为注释说明。
+
+#### 2. 退出登录按钮无响应
+
+**问题**：门店端退出按钮的事件监听器代码缺失（`addEventListener` 开头丢失），点击无反应。
+
+**修复**：`static/js/store.js` → 补充完整的 `logoutBtn.addEventListener('click', ...)` 代码。
+
+#### 3. 重启客户端设备授权超限
+
+**问题**：关闭客户端重新打开后，提示"该门店最多允许 N 台设备"。
+
+**根因**：`electron-main.js` 启动时调用 `session.clearStorageData({ storages: ['localstorage'] })` 清空了 localStorage 中的设备码，每次重启生成新设备码，数据库中的旧记录仍标记为 `is_active: true`，导致超限。
+
+**修复**：
+- `electron-main.js` → `clearStorageData` 排除 `localstorage`（只清 `cookies` 和 `cachestorage`）
+- `store_login` → 优先匹配当前用户自己的设备记录（退出重登不拦截）
+- `authorize_device` → 授权时同时设 `is_active: true`
+- `logout_device` → 拒绝时彻底删除该设备+账号所有记录
+
+#### 4. CDN 缓存导致前端更新不生效
+
+**问题**：`_headers` 中 `/*.html` 规则不匹配带 `?v=` 查询参数的 URL，页面被 Cloudflare CDN 缓存。
+
+**修复**：`_headers` → 添加 `/login*` 精确规则，强制 `Cache-Control: no-cache, no-store, must-revalidate, max-age=0`。
+
+### ⚡ 优化增强
+
+#### 5. 设备绑定锁定瞬间生效
+
+**问题**：已授权门店重新登录后，门店选择框需等 2-5 秒（`checkDeviceStores` 异步完成）才锁定，期间显示完整门店列表。
+
+**修复**：`checkDeviceStores` 结果缓存到 `localStorage`，下次打开页面**立即读取缓存锁定门店**（0 毫秒延迟），后台静默刷新。
+
+#### 6. 管理员后台优化
+
+- 豁免账号（`15305479520`、`admin`）不出现在已授权/待授权列表中
+- `debug_get_all_authorized` 查询排除管理员和豁免账号
+
+### 🔧 工具优化
+
+#### 7. 一键发布工具 `发布.bat`
+
+合并原来的 3 个工具（`打包门店端.bat`、`推送到GitHub.bat`、`一键部署.bat`）为统一的菜单式工具：
+
+| 选项 | 功能 |
+|------|------|
+| `[1]` 仅部署网页 | Edge Function + Cloudflare Pages |
+| `[2]` 部署 + 打包 | 日常发版用 |
+| `[3]` 完整发布 + GitHub | 正式发版用 |
+| `[5]` 仅打包客户端 | 只改 electron-main.js 时用 |
+
+### 📁 涉及文件
+
+| 文件 | 变更 |
+|------|------|
+| `login.html` | 移除重复 `const` 声明；简化为 `fillAccounts()`；缓存设备绑定结果 |
+| `static/js/store.js` | 修复退出按钮事件监听器 |
+| `electron-main.js` | `clearStorageData` 排除 `localStorage`；去重清理逻辑 |
+| `_headers` | 添加 `/login*` 精确禁缓存规则 |
+| `supabase/functions/query-shortage-data/index.ts` | 修复 `store_login`、`authorize_device`、`logout_device`、`debug_get_all_authorized` |
+| `发布.bat` | 新增统一发布工具 |
+
+---
+
 ## 项目发展历程
 
 | 版本 | 日期 | 主要内容 |
@@ -1027,3 +1104,5 @@ GitHub Actions 中的 `wrangler deploy supabase/functions/...` 命令无法正�
 | v3.18.0 | 2026-05-19 | 管理后台增强（修改密码、自动化部署配置） |
 | v3.18.1 | 2026-05-19 | 登录模式切换（员工/管理员）、修复自动部署 |
 | v3.18.5 | 2026-05-19 | 设备授权优化、启动体验优化、自动更新配置 |
+| v3.18.6 | 2026-05-20 | 库存同步机制重构、设备授权增强、各店库存优化 |
+| v3.18.7 | 2026-05-21 | 登录页致命 Bug 修复、设备码持久化、缓存优化 |
