@@ -1,6 +1,6 @@
 # 缺货统计系统 — 完整项目文档
 
-> **适用版本**：v3.18.6 | **更新日期**：2026-05-20  
+> **适用版本**：v3.18.7 | **更新日期**：2026-05-22  
 > **项目名称**：WSZH-ShortageStore | **所属**：微山县众和医药连锁有限公司
 
 ---
@@ -174,19 +174,42 @@
 
 ## 四、数据流向
 
-### 4.1 库存数据链路
+### 4.1 完整数据链路
 
 ```
-ZHYYLS 源系统（Vptype + GoodsStocks + Vsalebill）
-  ↓ usp_Sync_AllShortageCache 存储过程（计算汇总）
-RQZT.dbo.SPFXB_Result（中间缓存表）
-  ↓ sync_with_auto_status（管理员触发）
-Supabase shortage_storestock_cache（Supabase 缓存）
-  ↓ get_store_inventory / get_product_detail
-门店前端 / 管理后台（展示）
+ZHYYLS 实时数据库（药房 ERP 系统）
+  │  ┌ Zhyyls.dbo.Vbillindex, Vsalebill    → 90天/180天销售明细
+  │  ├ Zhyyls.dbo.GoodsStocks               → 门店实时库存
+  │  ├ Zhyyls.dbo.Vptype, cstype            → 商品主表、生产厂商
+  │  └ Zhyyls.dbo.Gp_SendDoing              → 配送在途数量
+  │
+  ↓ SPFXB 存储过程（Excel VBA 手动调用）
+  │  ┌ @RefreshRanking = 1：全量刷新（重算排名/标记/标准库存）
+  │  └ @RefreshRanking = 0：数据刷新（仅更新销售/库存/在途）
+  │
+RQZT.dbo.SPFXB_Result（核心缓存表 → 网页直读）
+  │
+  ├──→ 门店「刷新库存」→ usp_Sync_AllShortageCache → 查 SPFXB_Result（实时，3s）
+  │     注：usp_Sync_AllShortageCache 本身不刷新数据，只是从 SPFXB_Result 搬到 Supabase
+  │
+  ├──→ 定时任务（每30分钟）→ usp_Sync_AllShortageCache → Supabase shortage_storestock_cache
+  │     用途：预热缓存，门店打开页面即显示（50ms）
+  │
+  └──→ 管理员「同步采购计划」→ usp_Sync_AllShortageCache → usp_AutoDetectOrderStatus
+         + 同步到 Supabase
+
+ZHYYLS 实时表 → SPFXB 存储过程：⚠️ 只能 Excel VBA 手动调用，无自动机制
+SPFXB_Result → Supabase：   ✅ 每30分钟自动同步 + 刷新库存时实时同步
 ```
 
-**刷新库存捷径**：门店端点击「刷新库存」→ 直接同步 SPFXB_Result + 查 SQL Server（绕过 Supabase 缓存）
+### 4.2 关键理解
+
+| 问题 | 答案 |
+|------|------|
+| 30分钟定时任务刷新的是源数据吗？ | ❌ 否。它只从 SPFXB_Result 读到 Supabase，不会让 SPFXB_Result 变新 |
+| 真正让数据"变新"的是什么？ | Excel VBA 的「全量刷新」/「数据刷新」按钮，调用 SPFXB 从 ZHYYLS 实时取数 |
+| 门店刷新库存拿到的是最新数据吗？ | ✅ 是（前提有人跑过 Excel VBA 刷新） |
+| SPFXB_Result 会自动更新吗？ | ❌ 不会，必须人工跑 Excel VBA
 
 ### 4.2 门店端数据流
 
@@ -327,14 +350,44 @@ Supabase shortage_storestock_cache（Supabase 缓存）
 
 ### 5.3 SQL Server 存储过程
 
-| 存储过程 | 用途 |
-|------|------|
-| `usp_Sync_AllShortageCache` | 全量同步 SPFXB_Result（从源系统计算汇总） |
-| `usp_Sync_Shortage_ZHYYLS_Only` | 仅同步 ZHYYLS 实时数据 |
-| `usp_GetPurchasePlanWithFeedback` | 采购计划查询（含订货反馈状态） |
-| `usp_UpdateActualOrder` | 设置实际订货数量 → 自动改为"已订购" |
-| `usp_AutoDetectOrderStatus_Feedback` | 自动检测补货状态变化 |
-| `usp_GetSyncLog` | 获取同步日志 |
+| 存储过程 | 数据库 | 用途 | 调用方式 |
+|------|------|------|------|
+| **`SPFXB`** | RQZT | **核心**：从 ZHYYLS 实时表取数 → 写入 SPFXB_Result。@RefreshRanking=1 全量(含排名)，=0 增量 | Excel VBA 手动 |
+| `SPFXB_RefreshDerived` | RQZT | 刷新派生字段（标准差、安全库存、门店计划） | 确认值更新后触发 |
+| `usp_Sync_AllShortageCache` | RQZT | 调度器：依次调用3个子过程（搬运数据，不刷新源） | 定时任务/管理员同步 |
+| `usp_Sync_ShortageStoreStockCache` | RQZT | 子过程1：只统计行数（实际无写入逻辑） | 被父过程调用 |
+| `usp_Sync_ShortageProductCache` | RQZT | 子过程2：从缓存表去重商品数 | 被父过程调用 |
+| `usp_Sync_ShortagePurchasePlanCache` | RQZT | 子过程3：汇总缺货商品到采购计划缓存 | 被父过程调用 |
+| `usp_GetPurchasePlan` | RQZT | 查询采购计划（含订货反馈） | VBA 生成采购计划 |
+| `usp_GetPurchasePlanWithFeedback` | RQZT | 采购计划查询（含订货反馈状态） | Edge Function |
+| `usp_UpdateActualOrder` | RQZT | 写入实际订货数量 → 自动改状态为"已订购" | VBA 上传 / Edge Function |
+| `usp_AutoDetectOrderStatus_Feedback` | RQZT | 自动检测补货状态变化 | 定时任务 / 管理员同步 |
+| `Gp_SendDoing` | ZHYYLS | 查询配送在途数据 | 被 SPFXB 调用 |
+
+### 5.4 Excel VBA 按钮功能
+
+> Excel 文件：商品分析表 SPFXB（通过 ADODB 直连 SQL Server）
+
+| 按钮 | 调用 | 作用 | 耗时 |
+|------|------|------|:--:|
+| **全量刷新** | `SPFXB @RefreshRanking=1` | 从 ZHYYLS 实时取销售/库存/在途 → 重新计算排名/标记/标准库存 → 写入 SPFXB_Result | 10-20s |
+| **数据刷新** | `SPFXB @RefreshRanking=0` | 从 ZHYYLS 实时更新销售/库存/在途（不改排名和标记）→ 保留手工确认值 | 5-15s |
+| **手工确认** | `UPDATE SPFXB_Result` | 将 Excel 修改的「标准库存数量确认」写入数据库 → 重新计算派生字段 | 1-3s |
+| **导入门店确认** | `UPDATE + SPFXB_RefreshDerived` | 批量导入门店回传的确认文件，差值>50 弹窗提醒 | — |
+| **重置确认值** | `UPDATE 确认值 = 标准值` | 所有「标准库存数量确认」重置为系统自动计算值 | 2-5s |
+| **生成采购计划** | `usp_GetPurchasePlan` | 从 SPFXB_Result 汇总缺货商品 → 写入 Excel「采购计划」工作表 | — |
+| **上传订货数量** | `usp_UpdateActualOrder` | 读取采购计划工作表的实际订货列 → 逐行调用存储过程回写数据库 | — |
+| **拆分导出** | 纯 VBA | 按门店拆分标准库存表 → 排除敏感字段 → 生成 .xlsx（供门店确认） | 15-30s |
+
+### 5.5 VBA 按钮使用顺序
+
+```
+① 全量刷新  →  ② 手工确认（调整标准库存）  →  ③ 生成采购计划
+                                                    ↓
+    ④ 拆分导出（分发给门店）                        ⑤ 上传订货数量
+    
+    ↻ 每天重复：数据刷新（增量，保留排名和确认值）
+```
 
 ---
 
