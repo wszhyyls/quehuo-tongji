@@ -1,6 +1,6 @@
 {
   "name": "wszh-shortage-store",
-  "version": "3.19.0",
+  "version": "5.5.0",
   "description": "微山县众和医药连锁有限公司 - 门店缺货上报客户端",
   "main": "electron-main.js",
   "scripts": {
@@ -47,8 +47,9 @@
     }
   },
   "dependencies": {
+    "electron-updater": "^6.1.7",
     "pptxgenjs": "^4.0.1",
-    "electron-updater": "^6.1.7"
+    "xlsx": "^0.18.5"
   },
   "devDependencies": {
     "electron": "^28.0.0",

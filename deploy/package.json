@@ -1,0 +1,58 @@
+{
+  "name": "wszh-shortage-store",
+  "version": "5.5.0",
+  "description": "微山县众和医药连锁有限公司 - 门店缺货上报客户端",
+  "main": "electron-main.js",
+  "scripts": {
+    "start": "electron .",
+    "build": "electron-builder",
+    "build:win": "electron-builder --win --c.directories.output=dist"
+  },
+  "build": {
+    "appId": "com.wszh.shortage-store",
+    "productName": "WSZH-ShortageStore",
+    "directories": {
+      "output": "dist"
+    },
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "icon": "static/icon-512.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    },
+    "files": [
+      "electron-main.js",
+      "preload.js",
+      "store.html",
+      "login.html",
+      "static/**/*",
+      "!static/**/*.map"
+    ],
+    "extraResources": [
+      {
+        "from": "static/",
+        "to": "static/",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "publish": {
+      "provider": "generic",
+      "url": "https://wszhyy.pages.dev/releases/"
+    }
+  },
+  "dependencies": {
+    "electron-updater": "^6.1.7",
+    "pptxgenjs": "^4.0.1",
+    "xlsx": "^0.18.5"
+  },
+  "devDependencies": {
+    "electron": "^28.0.0",
+    "electron-builder": "^24.9.1"
+  }
+}
