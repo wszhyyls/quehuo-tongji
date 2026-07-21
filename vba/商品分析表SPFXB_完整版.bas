@@ -3,7 +3,7 @@ Option Explicit
 ' ============================================================
 ' 数据库连接参数
 ' ============================================================
-Const SERVER_NAME = "REDACTED_SQL_SERVER_IP,1290"
+Const SERVER_NAME = "221.6.168.13,1290"
 Const DATABASE_NAME = "RQZT"
 Const DB_USER = "000000"
 Const DB_PASSWORD = "1000000"

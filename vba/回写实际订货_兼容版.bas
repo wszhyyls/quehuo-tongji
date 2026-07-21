@@ -9,7 +9,7 @@ Option Explicit
 ' -----------------------------------------------------------
 ' 连接参数（请根据实际情况修改）
 ' -----------------------------------------------------------
-Private Const SERVER_NAME As String = "REDACTED_SQL_SERVER_IP,1290"
+Private Const SERVER_NAME As String = "221.6.168.13,1290"
 Private Const DATABASE_NAME As String = "RQZT"
 Private Const DB_USER As String = "zhyy02"
 Private Const DB_PASSWORD As String = "你的密码"   ' <-- 修改为实际密码
