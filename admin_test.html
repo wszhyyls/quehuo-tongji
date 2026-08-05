@@ -1,0 +1,542 @@
+﻿<!DOCTYPE html>
+<html lang="zh-CN" data-theme="purple">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+
+    <!-- PWA -->
+    <link rel="manifest" href="./static/manifest.json">
+    <link rel="apple-touch-icon" href="./static/icon-192.png">
+    <meta name="theme-color" content="#667eea">
+
+    <title>微山县众和医药连锁有限公司 药品订购系统 - 管理后台</title>
+    <link rel="stylesheet" href="./static/css/style.css?v=600">
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+    <script src="./static/js/utils.js?v=600"></script>
+</head>
+<body class="admin-page">
+    <div class="app-header">
+        <div class="header-left">
+            <img src="./static/logo.jpg" class="company-logo" alt="LOGO">
+            <span class="company-name">微山县众和医药连锁有限公司</span>
+        </div>
+        <div class="header-right">
+            <button id="themeBtn" class="btn-theme" title="切换主题">切换主题</button>
+            <button id="logoutBtn" class="btn-logout">退出登录</button>
+        </div>
+    </div>
+
+    <div class="app-container">
+        <div class="store-name-bar">
+            <h1 class="store-title">管理后台</h1>
+        </div>
+
+        <div class="order-tabs admin-tabs">
+            <button class="tab-btn active" data-tab="summary">缺货汇总<span class="tab-badge" id="shortageBadge"></span></button>
+            <button class="tab-btn" data-tab="new">新品汇总<span class="tab-badge" id="newBadge"></span></button>
+            <button class="tab-btn" onclick="window.open('procurement.html','_self')" style="background:linear-gradient(135deg,#f59e0b,#d97706);color:#fff;font-weight:600;">采购记录</button>
+            <button class="tab-btn" data-tab="employees">员工管理</button>
+            <button class="tab-btn" data-tab="devices">设备授权</button>
+            <button class="tab-btn" data-tab="users">门店管理</button>
+            <button class="tab-btn" data-tab="audit">操作日志</button>
+            <button class="tab-btn" data-tab="admins" id="adminsTabBtn" style="display:none;">子账号管理</button>
+        </div>
+
+        <!-- 缺货汇总 -->
+        <div id="tab-summary" class="tab-content active">
+            <div class="summary-stats">
+                <div class="stat-card stat-card-clickable" onclick="filterByStat('已订购')" title="筛选已订购"><span class="stat-value" id="orderedCount">0</span><span class="stat-label">已订购</span></div>
+                <div class="stat-card stat-card-clickable" onclick="filterByStat('待付款')" title="筛选待付款"><span class="stat-value" id="paymentCount">0</span><span class="stat-label">待付款</span></div>
+                <div class="stat-card stat-card-clickable" onclick="filterByStat('已完成')" title="筛选已完成"><span class="stat-value" id="completedTotalCount">0</span><span class="stat-label">已完成</span></div>
+                <div class="stat-card stat-card-clickable" onclick="filterByStat('待处理')" title="筛选待处理"><span class="stat-value" id="pendingCount">0</span><span class="stat-label">待处理</span></div>
+                <div class="stat-card stat-card-clickable" onclick="filterByStat('已到货')" title="筛选已到货"><span class="stat-value" id="arrivedCount">0</span><span class="stat-label">已到货</span></div>
+                <div class="stat-card stat-card-clickable" onclick="filterByStat('今日上报')" title="筛选今日上报"><span class="stat-value" id="todayCount">0</span><span class="stat-label">今日上报</span></div>
+            </div>
+            
+            <div class="list-card">
+                <div class="list-header">
+                    <h2>缺货订购汇总</h2>
+                    <div class="filter-bar">
+                        <!-- 统一筛选入口 -->
+                        <div class="excel-filter" id="supplierFilterWrap">
+                            <button class="excel-filter-trigger" onclick="toggleExcelFilter(event)" style="min-width:110px;">
+                                <span id="supplierFilterText">供货商筛选</span><span class="excel-filter-arrow">▼</span>
+                            </button>
+                            <div class="excel-filter-panel" id="supplierFilterPanel" style="min-width:280px;max-height:480px;">
+                                <!-- ① 关键字搜索 -->
+                                <input type="text" id="supplierSearchInput" placeholder="搜索供货商..." class="excel-filter-search" oninput="onSupplierKeywordChange()">
+                                <!-- ② 供货商多选列表 -->
+                                <div class="excel-filter-list" id="supplierDropdown" style="max-height:180px;"></div>
+                                <div class="excel-filter-actions" style="border-top:none;padding-top:0;">
+                                    <button class="excel-filter-btn ok" onclick="applySupplierFilter()">确定</button>
+                                    <button class="excel-filter-btn cancel" onclick="cancelSupplierFilter()">取消</button>
+                                </div>
+                                <!-- ③ 高级筛选折叠区 -->
+                                <div style="border-top:1px solid var(--input-border);padding:6px 10px;">
+                                    <div onclick="toggleAdvSection()" style="cursor:pointer;display:flex;align-items:center;justify-content:space-between;font-size:12px;color:var(--text-muted);">
+                                        <span>高级筛选 <span id="advCondCount" style="color:var(--accent);font-weight:600;"></span></span>
+                                        <span id="advToggleIcon" style="font-size:10px;">▼</span>
+                                    </div>
+                                    <div id="advSection" style="display:none;margin-top:6px;">
+                                        <div id="advFilterRows"></div>
+                                        <div style="margin-top:4px;">
+                                            <button id="advAddBtn" class="excel-filter-btn" style="font-size:11px;" onclick="addAdvFilterRow()">+ 添加条件</button>
+                                            <span style="font-size:11px;color:var(--text-muted);margin-left:4px;">AND</span>
+                                        </div>
+                                        <div style="display:flex;gap:4px;margin-top:6px;justify-content:flex-end;">
+                                            <button class="excel-filter-btn cancel" onclick="clearAdvFilter()" style="font-size:11px;">清除</button>
+                                            <button class="excel-filter-btn ok" onclick="applyAdvFilter()" style="font-size:11px;">应用</button>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                        <select id="statusFilter" class="filter-select-sm" style="width:auto;padding:4px 8px;font-size:12px;" onchange="applyStatusFilter()">
+                            <option value="">状态筛选</option>
+                            <option value="待处理">待处理</option><option value="已订购">已订购</option>
+                            <option value="已到货">已到货</option>
+                            <option value="已完成">已完成</option><option value="待付款">待付款</option>
+                            <option value="厂家断货">厂家断货</option>
+                        </select>
+                        <input type="text" id="productCodeSearch" placeholder="商品编码" class="filter-input-sm" style="width:120px;padding:4px 8px;font-size:12px;" oninput="onProductCodeChange()">
+                        <button id="syncPlanBtn" class="btn-fbar" style="background:var(--accent);color:#fff;font-weight:600;" title="按门店自动判定：仓库满足→已到货 / 门店满足→已完成">一键同步</button>
+                        <button id="refreshBtn" class="btn-fbar" style="background:var(--accent);color:#fff;font-weight:600;" title="重新加载缺货汇总数据，不触发同步流程">刷新订购数据</button>
+                    <span style="font-size:12px;color:var(--text-muted);">自动刷新:</span>
+                    <select id="autoRefreshInterval" class="filter-select-sm" style="width:auto;padding:4px 8px;font-size:12px;">
+                        <option value="0">关闭</option>
+                        <option value="30">30秒</option>
+                        <option value="60" selected>1分钟</option>
+                        <option value="300">5分钟</option>
+                        <option value="600">10分钟</option>
+                    </select>
+                    <span id="refreshIndicator" class="refresh-indicator" style="display:none;font-size:11px;margin-left:4px;">●</span>
+                </div>
+                </div>
+                <!-- 批量操作工具栏 -->
+                <div id="batchToolbar" class="batch-toolbar" style="display:none;">
+                    <span>已选择 <strong id="selectedCount">0</strong> 项</span>
+                    <select id="batchTargetStatus" class="filter-select-sm" style="width:auto;margin-right:6px;" onchange="this.title='批量目标状态：'+this.value">
+                        <option value="待处理">待处理</option>
+                        <option value="配货中">配货中</option>
+                        <option value="已订购">已订购</option>
+                        <option value="已到货" selected>已到货</option>
+                        <option value="已完成">已完成</option>
+                        <option value="待付款">待付款</option>
+                        <option value="厂家断货">厂家断货</option>
+                    </select>
+                    <button id="batchSetStatusBtn" class="btn-batch btn-batch-arrived" onclick="batchSetStatus()">批量标记</button>
+                    <button class="btn-batch btn-batch-clear" onclick="clearSelection()">清除选择</button>
+                </div>
+                
+                <div class="table-wrapper summary-table-container">
+                    <table class="data-table" id="summaryTable">
+                        <thead><tr><th style="width:26px;"><input type="checkbox" id="selectAllCheckbox" onchange="toggleSelectAll()"></th><th style="width:60px;">供货商</th><th style="width:55px;padding-left:0;padding-right:4px;">编码</th><th style="width:120px;">品名</th><th style="width:50px;">规格</th><th style="width:36px;">紧急</th><th style="width:36px;">需求</th><th style="width:60px;">状态</th><th style="width:40px;">操作</th><th style="width:55px;">仓库库存</th></tr></thead>
+                        <tbody id="summaryTbody"></tbody>
+                    </table>
+                </div>
+                
+                <!-- 翻页控制 -->
+                <div id="paginationBar" class="pagination-bar" style="display:none;">
+                    <span id="pageInfo" style="font-size:14px;color:var(--text-secondary);"></span>
+                    <div class="pagination-btns">
+                        <button id="prevPageBtn" class="btn-page" onclick="changePage(-1)">上一页</button>
+                        <div id="pageNumbers" style="display:flex;gap:4px;align-items:center;"></div>
+                        <button id="nextPageBtn" class="btn-page" onclick="changePage(1)">下一页</button>
+                        <span style="font-size:13px;margin-left:8px;">跳至</span>
+                        <input type="number" id="pageJumpInput" style="width:42px;height:28px;text-align:center;border:1px solid var(--input-border);border-radius:4px;font-size:13px;" min="1" onkeydown="if(event.key==='Enter')jumpToPage()">
+                        <span style="font-size:13px;">页</span>
+                        <button class="btn-page" onclick="jumpToPage()">GO</button>
+                    </div>
+                </div>
+            </div>
+            
+            <!-- 已完成订单折叠区 -->
+            <div class="list-card" id="completedCard" style="display:none;">
+                <div class="list-header" style="cursor:pointer;" onclick="toggleCompletedSection()">
+                    <h2 style="flex:1;">✅ 已完成订单 <span id="completedCount" style="font-size:14px;color:var(--text-muted);"></span></h2>
+                    <input type="text" id="completedCodeSearch" placeholder="商品编码筛选" class="filter-input-sm" style="width:140px;padding:4px 8px;font-size:12px;margin-right:8px;" onclick="event.stopPropagation()" oninput="onCompletedCodeChange()">
+                    <span id="completedToggle" style="font-size:18px;">▲ 收起</span>
+                </div>
+                <div id="completedBody" style="display:block;">
+                    <div class="table-wrapper">
+                        <table class="data-table">
+                            <thead><tr><th style="width:60px;">供货商</th><th style="width:55px;padding-left:0;padding-right:4px;">编码</th><th style="width:140px;">品名</th><th style="width:65px;padding-left:4px;">规格</th><th style="width:70px;">厂家</th><th style="width:60px;">状态</th><th style="width:38px;">明细</th><th style="width:105px;">完成时间</th><th style="width:60px;">操作人</th><th style="width:45px;">备注</th></tr></thead>
+                            <tbody id="completedTbody"></tbody>
+                        </table>
+                    </div>
+                    <div id="completedPagination" class="pagination-bar" style="justify-content:center;"></div>
+                </div>
+            </div>
+        </div>
+
+        <!-- 新品汇总 -->
+        <div id="tab-new" class="tab-content">
+            <div class="summary-stats">
+                <div class="stat-card"><span class="stat-value" id="newTotalCount">0</span><span class="stat-label">新品上报</span></div>
+                <div class="stat-card"><span class="stat-value" id="newProductCount">0</span><span class="stat-label">新品品种</span></div>
+                <div class="stat-card"><span class="stat-value" id="newTodayCount">0</span><span class="stat-label">今日上报</span></div>
+            </div>
+            <div class="list-card">
+                <div class="list-header"><h2>新品订购汇总</h2><button id="refreshNewBtn" class="btn-search">刷新</button></div>
+                <div class="table-wrapper">
+                    <table class="data-table">
+                        <thead><tr><th>商品名称</th><th>规格</th><th>参考厂家</th><th>紧急程度</th><th>总需求</th><th>审批状态</th><th>操作</th><th>删除</th></tr></thead>
+                        <tbody id="newGroupTbody"></tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+
+        <!-- 员工管理（新）-->
+        <div id="tab-employees" class="tab-content">
+            <div class="list-card">
+                <div class="list-header">
+                    <h2>门店员工管理</h2>
+                    <button id="addEmployeeBtn" class="btn-search" style="background:var(--accent);">添加员工</button>
+                    <button id="refreshEmpBtn" class="btn-search">刷新</button>
+                </div>
+                <!-- 员工列表 -->
+                <div class="table-wrapper">
+                    <table class="data-table">
+                        <thead>
+                            <tr>
+                                <th>手机号</th><th>姓名</th><th>所属门店</th>
+                                <th>设备绑定</th><th>状态</th><th>创建时间</th>
+                                <th>密码</th><th>操作</th>
+                            </tr>
+                        </thead>
+                        <tbody id="employeeTbody"></tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+
+        <!-- 设备授权管理 -->
+        <div id="tab-devices" class="tab-content">
+            <!-- 待授权设备 -->
+            <div class="list-card" style="margin-bottom:15px;">
+                <div class="list-header">
+                    <h2 style="color:#e74c3c;">待授权设备</h2>
+                    <button class="btn-search" style="margin-right:6px;background:#4CAF50;" onclick="batchAuthorizeAll()">一键授权全部</button>
+                    <button id="refreshDeviceBtn" class="btn-search">刷新</button>
+                </div>
+                <div class="table-wrapper">
+                    <table class="data-table">
+                        <thead>
+                            <tr>
+                                <th>账号类型</th><th>账号名称</th><th>设备码</th><th>申请时间</th><th>状态</th><th>操作</th>
+                            </tr>
+                        </thead>
+                        <tbody id="deviceTbody">
+                            <tr><td colspan="6" style="text-align:center;color:#999;">加载中...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+                <div style="margin-top:12px;padding:10px;background:#fff3cd;border-radius:8px;font-size:13px;color:#856404;">
+                    <strong>提示：</strong>新设备首次登录需要管理员授权。设备码是设备的唯一标识，可用于识别设备。
+                </div>
+            </div>
+
+            <!-- 已授权设备 -->
+            <div class="list-card">
+                <div class="list-header">
+                    <h2>已授权设备</h2>
+                    <button class="btn-search" style="margin-right:6px;background:#e74c3c;" onclick="clearAllDeviceAuth()">清除所有设备授权</button>
+                    <button class="btn-search" onclick="loadAuthorizedDevices()">刷新</button>
+                </div>
+                <div class="table-wrapper">
+                    <table class="data-table">
+                        <thead>
+                            <tr>
+                                <th>账号类型</th><th>姓名</th><th>手机号</th><th>设备码</th><th>授权状态</th><th>操作</th>
+                            </tr>
+                        </thead>
+                        <tbody id="authorizedDeviceTbody">
+                            <tr><td colspan="6" style="text-align:center;color:#999;">点击刷新加载</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+
+        <!-- 门店管理 -->
+        <div id="tab-users" class="tab-content">
+            <div class="list-card">
+                <h2>门店管理</h2>
+                <div class="table-wrapper">
+                    <table class="data-table">
+                        <thead><tr><th>账号</th><th>门店名称</th><th>状态</th></tr></thead>
+                        <tbody id="usersTbody"></tbody>
+                    </table>
+                </div>
+                <div style="margin-top:12px;padding:10px;background:#e3f2fd;border-radius:8px;font-size:13px;color:#0d47a1;">
+                    <strong>提示：</strong>门店账号在 <a href="login.html" target="_blank" style="color:#1565c0;">登录页面</a> 配置。此处仅展示账号状态。
+                </div>
+            </div>
+        </div>
+
+        <!-- 操作日志 -->
+        <div id="tab-audit" class="tab-content">
+            <div class="list-card">
+                <div class="list-header"><h2>操作日志</h2><button id="refreshAuditBtn" class="btn-search">刷新</button></div>
+                <div class="table-wrapper">
+                    <table class="audit-table">
+                        <thead><tr><th>时间</th><th>用户</th><th>操作</th><th>详情</th></tr></thead>
+                        <tbody id="auditTbody"></tbody>
+                    </table>
+                </div>
+            </div>
+            
+            <!-- 状态变更日志 -->
+            <div class="list-card" style="margin-top:16px;">
+                <div class="list-header">
+                    <h2>📋 状态变更日志</h2>
+                    <div style="display:flex;gap:8px;align-items:center;">
+                        <button id="backfillTimeBtn" class="btn-search" style="background:#10b981;color:#fff;font-size:13px;padding:6px 12px;" onclick="backfillStatusTime()" title="从 RQZT 状态变更表回填操作时间到 Supabase">回填操作时间</button>
+                        <input type="text" id="statusLogProductCode" placeholder="商品编码筛选" style="width:130px;padding:6px 10px;border-radius:8px;border:1px solid var(--input-border);font-size:13px;">
+                        <button id="statusLogQueryBtn" class="btn-search" style="padding:8px 14px;font-size:13px;">查询</button>
+                    </div>
+                </div>
+                <div class="table-wrapper">
+                    <table class="data-table" style="table-layout:fixed;">
+                        <thead><tr>
+                            <th style="width:95px;">变更时间</th>
+                            <th style="width:80px;">商品编码</th>
+                            <th style="width:65px;">原状态</th>
+                            <th style="width:65px;">新状态</th>
+                            <th style="width:70px;">操作人</th>
+                            <th>备注</th>
+                        </tr></thead>
+                        <tbody id="statusLogTbody">
+                            <tr><td colspan="6" style="text-align:center;color:var(--text-muted);">点击「查询」加载状态变更记录</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+
+        <!-- 子账号管理（仅超级管理员可见）-->
+        <div id="tab-admins" class="tab-content">
+            <div class="list-card">
+                <div class="list-header">
+                    <h2>管理员子账号</h2>
+                    <button id="addAdminBtn" class="btn-search" style="background:var(--accent);">添加子账号</button>
+                    <button id="refreshAdminBtn" class="btn-search">刷新</button>
+                </div>
+                <div class="table-wrapper">
+                    <table class="data-table">
+                        <thead>
+                            <tr>
+                                <th>账号</th><th>姓名</th><th>角色</th><th>权限</th><th>状态</th><th>创建时间</th><th>操作</th>
+                            </tr>
+                        </thead>
+                        <tbody id="adminTbody"></tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- 明细弹窗 -->
+    <div id="detailModal" class="modal">
+        <div class="modal-content detail-modal-content" style="max-width:600px;">
+            <div class="stock-modal-header">
+                <h3 id="detailTitle">需求明细</h3>
+                <button id="detailModalClose" class="btn-modal-close">×</button>
+            </div>
+            <div id="detailProductInfo" style="padding:10px 16px;font-size:14px;color:var(--text-secondary);border-bottom:1px solid var(--input-border);background:linear-gradient(135deg,#667eea18,#764ba218);font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"></div>
+            <div style="padding:8px 16px;background:#f8f9fa;border-bottom:1px solid #e0e0e0;display:flex;align-items:center;gap:12px;font-size:12px;">
+                <label style="display:flex;align-items:center;gap:4px;cursor:pointer;color:#555;">
+                    <input type="checkbox" id="detailHideCompleted" onchange="toggleHideCompleted()">
+                    <span>只看未完成门店（已配送≥需求会自动隐藏）</span>
+                </label>
+            </div>
+            <div class="stock-modal-body" style="padding:0;">
+                <table class="stock-table stock-compact-table" id="detailTable" style="font-size:13px;table-layout:fixed;width:100%;">
+                    <thead><tr><th style="width:75px;">日期</th><th style="width:90px;">门店</th><th style="width:45px;">库存</th><th style="width:55px;">已配送</th><th style="width:60px;">状态</th><th style="width:45px;">需求</th><th style="width:65px;">上报人</th></tr></thead>
+                    <tbody id="detailTbody"></tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <div id="alertModal" class="modal">
+        <div class="modal-content">
+            <h3>提示</h3>
+            <p id="alertMsg"></p>
+            <button id="alertOkBtn" class="btn-primary">确定</button>
+        </div>
+    </div>
+
+    <!-- 添加员工弹窗 -->
+    <div id="empModal" class="modal">
+        <div class="modal-content">
+            <h3>添加门店员工</h3>
+            <div style="padding:10px 20px;">
+                <div class="form-group" style="margin-bottom:12px;">
+                    <label>手机号</label>
+                    <input type="tel" id="empPhoneInput" placeholder="11位手机号" maxlength="11" inputmode="numeric" style="width:100%;padding:8px;border-radius:6px;border:1px solid #ddd;">
+                </div>
+                <div class="form-group" style="margin-bottom:12px;">
+                    <label>姓名</label>
+                    <input type="text" id="empNameInput" placeholder="员工姓名（选填）" style="width:100%;padding:8px;border-radius:6px;border:1px solid #ddd;">
+                </div>
+                <div class="form-group" style="margin-bottom:16px;">
+                    <label>所属门店</label>
+                    <select id="empStoreSelect" style="width:100%;padding:8px;border-radius:6px;border:1px solid #ddd;">
+                        <option value="">请选择门店</option>
+                    </select>
+                </div>
+                <div style="display:flex;gap:8px;">
+                    <button id="empSaveBtn" class="btn-primary" style="flex:1;padding:10px;">确认添加</button>
+                    <button id="empCancelBtn" class="btn-secondary" style="flex:1;padding:10px;">取消</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+
+
+    <!-- 修改密码弹窗 -->
+    <div id="passwordModal" class="modal">
+        <div class="modal-content">
+            <h3>修改员工密码</h3>
+            <div style="padding:10px 20px;">
+                <div class="form-group" style="margin-bottom:12px;">
+                    <label>员工手机号</label>
+                    <input type="text" id="pwdEmpPhone" readonly style="width:100%;padding:8px;border-radius:6px;border:1px solid #ddd;background:#f0f0f0;color:#666;">
+                </div>
+                <div class="form-group" style="margin-bottom:12px;">
+                    <label>新密码</label>
+                    <input type="password" id="pwdNewPassword" placeholder="请输入新密码（至少4位）" style="width:100%;padding:8px;border-radius:6px;border:1px solid #ddd;">
+                </div>
+                <div class="form-group" style="margin-bottom:12px;">
+                    <label>确认密码</label>
+                    <input type="password" id="pwdConfirmPassword" placeholder="再次输入新密码" style="width:100%;padding:8px;border-radius:6px;border:1px solid #ddd;">
+                </div>
+                <div style="display:flex;gap:8px;">
+                    <button id="pwdSaveBtn" class="btn-primary" style="flex:1;padding:10px;">确认修改</button>
+                    <button id="pwdCancelBtn" class="btn-secondary" style="flex:1;padding:10px;">取消</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- 订货管理弹窗 -->
+    <div id="orderModal" class="modal">
+        <div class="modal-content">
+            <div class="stock-modal-header">
+                <h3 id="orderModalTitle">订货状态管理</h3>
+                <button id="orderModalClose" class="btn-modal-close">×</button>
+            </div>
+            <div class="stock-modal-body">
+                <table class="stock-table stock-compact-table" style="margin-bottom:15px;">
+                    <tr><td style="background:#f5f5ff;font-weight:bold;width:90px;">商品编码</td><td id="omProductCode">-</td></tr>
+                    <tr><td style="background:#f5f5ff;font-weight:bold;">商品名称</td><td id="omProductName">-</td></tr>
+                    <tr><td style="background:#f5f5ff;font-weight:bold;">门店总需求</td><td id="omTotalDemand" style="font-weight:bold;color:#e74c3c;">-</td></tr>
+                    <tr><td style="background:#f5f5ff;font-weight:bold;">当前库存</td><td id="omStock">-</td></tr>
+                    <tr><td style="background:#f5f5ff;font-weight:bold;">建议订货</td><td id="omSuggested">-</td></tr>
+                    <tr><td style="background:#f5f5ff;font-weight:bold;">当前状态</td><td id="omCurrentStatus">-</td></tr>
+                </table>
+
+                <div class="form-group" style="margin-bottom:14px;">
+                    <label style="font-weight:bold;display:block;margin-bottom:6px;color:#444;">
+                        实际订货数量
+                        <span style="font-size:11px;color:#999;font-weight:normal;float:right;">填写后自动改为「已订购」状态</span>
+                    </label>
+                    <input type="number" id="omActualQty" placeholder="输入实际订货数量，0表示取消订货"
+                        min="0" step="1" style="width:100%;padding:10px;border-radius:6px;border:2px solid #667eea;font-size:16px;text-align:center;">
+                </div>
+
+                <div class="form-group" style="margin-bottom:14px;">
+                    <label style="font-weight:bold;display:block;margin-bottom:6px;color:#444;">手动修改状态</label>
+                    <select id="omTargetStatus" style="width:100%;padding:9px;border-radius:6px;border:1px solid #ddd;font-size:14px;">
+                        <option value="">不修改</option>
+                        <option value="待处理">待处理</option>
+                        <option value="配货中">配货中</option>
+                        <option value="已订购">已订购</option>
+                        <option value="已到货">已到货</option>
+                        <option value="已完成">已完成</option>
+                        <option value="待付款">待付款</option>
+                        <option value="厂家断货">厂家断货</option>
+                    </select>
+                </div>
+
+                <div class="form-group" style="margin-bottom:16px;">
+                    <label style="font-weight:bold;display:block;margin-bottom:6px;color:#444;">备注</label>
+                    <textarea id="omRemark" rows="2" placeholder="可选填备注信息" 
+                        style="width:100%;padding:8px;border-radius:6px;border:1px solid #ddd;resize:none;"></textarea>
+                </div>
+
+                <div style="display:flex;gap:8px;margin-top:4px;">
+                    <button id="omSaveBtn" class="btn-primary" style="flex:1.2;padding:11px;font-size:15px;">保存修改</button>
+                    <button id="omCancelBtn" class="btn-secondary" style="flex:1;padding:11px;">取消</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- 添加/编辑子账号弹窗 -->
+    <div id="adminModal" class="modal">
+        <div class="modal-content">
+            <h3 id="adminModalTitle">添加子账号</h3>
+            <div style="padding:10px 20px;">
+                <input type="hidden" id="adminEditId" value="">
+                <div class="form-group" style="margin-bottom:12px;">
+                    <label>账号</label>
+                    <input type="text" id="adminUsernameInput" placeholder="登录账号" maxlength="50" style="width:100%;padding:8px;border-radius:6px;border:1px solid #ddd;" autocomplete="off">
+                </div>
+                <div class="form-group" style="margin-bottom:12px;">
+                    <label>密码</label>
+                    <input type="password" id="adminPasswordInput" placeholder="登录密码" style="width:100%;padding:8px;border-radius:6px;border:1px solid #ddd;">
+                </div>
+                <div class="form-group" style="margin-bottom:12px;">
+                    <label>姓名</label>
+                    <input type="text" id="adminNameInput" placeholder="显示名称" style="width:100%;padding:8px;border-radius:6px;border:1px solid #ddd;">
+                </div>
+                <div class="form-group" style="margin-bottom:12px;">
+                    <label>角色</label>
+                    <select id="adminRoleSelect" style="width:100%;padding:8px;border-radius:6px;border:1px solid #ddd;">
+                        <option value="admin">普通管理员</option>
+                        <option value="viewer">只读用户</option>
+                    </select>
+                </div>
+                <div class="form-group" style="margin-bottom:16px;">
+                    <label>权限配置</label>
+                    <div id="adminPermissionsBox" style="padding:10px;background:#f8f9fa;border-radius:6px;font-size:13px;">
+                        <label style="display:flex;align-items:center;gap:6px;margin-bottom:6px;cursor:pointer;"><input type="checkbox" class="perm-check" data-perm="view_summary" checked> 查看缺货汇总</label>
+                        <label style="display:flex;align-items:center;gap:6px;margin-bottom:6px;cursor:pointer;"><input type="checkbox" class="perm-check" data-perm="edit_status" checked> 修改补货状态</label>
+                        <label style="display:flex;align-items:center;gap:6px;margin-bottom:6px;cursor:pointer;"><input type="checkbox" class="perm-check" data-perm="manage_order" checked> 管理订货数量</label>
+                        <label style="display:flex;align-items:center;gap:6px;margin-bottom:6px;cursor:pointer;"><input type="checkbox" class="perm-check" data-perm="manage_employees"> 管理员工</label>
+                        <label style="display:flex;align-items:center;gap:6px;margin-bottom:6px;cursor:pointer;"><input type="checkbox" class="perm-check" data-perm="manage_devices"> 管理设备授权</label>
+                        <label style="display:flex;align-items:center;gap:6px;margin-bottom:6px;cursor:pointer;"><input type="checkbox" class="perm-check" data-perm="manage_stores"> 管理门店</label>
+                        <label style="display:flex;align-items:center;gap:6px;margin-bottom:6px;cursor:pointer;"><input type="checkbox" class="perm-check" data-perm="sync_data"> 同步采购计划</label>
+                        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" class="perm-check" data-perm="view_audit_log"> 查看操作日志</label>
+                    </div>
+                </div>
+                <div style="display:flex;gap:8px;">
+                    <button id="adminSaveBtn" class="btn-primary" style="flex:1;padding:10px;">确认添加</button>
+                    <button id="adminCancelBtn" class="btn-secondary" style="flex:1;padding:10px;">取消</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script src="./static/js/admin.js?v=600"></script>
+
+    <!-- ========== PWA Service Worker ========== -->
+    <script>
+      if ('serviceWorker' in navigator) {
+        window.addEventListener('load', () => {
+          navigator.serviceWorker.register('./static/sw.js')
+            .then((registration) => {
+              console.log('✅ Service Worker registered:', registration.scope);
+            })
+            .catch((error) => {
+              console.log('❌ Service Worker registration failed:', error);
+            });
+        });
+      }
+    </script>
+</body>
+</html>
