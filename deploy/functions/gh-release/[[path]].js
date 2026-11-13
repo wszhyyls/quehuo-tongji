@@ -4,7 +4,7 @@
 
 const GITHUB_REPO = "wszhyyls/quehuo-tongji";
 // 兜底版本：正常运行时会先读 releases/latest.yml，仅当读取失败才用这个值
-const DEFAULT_VERSION = "5.15.15";
+const DEFAULT_VERSION = "5.15.19";
 
 async function getLatestVersion() {
   try {

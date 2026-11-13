@@ -1,8 +1,8 @@
-version: 5.15.15
+version: 5.15.19
 files:
-  - url: https://qswpgnnedqvuegwfbprd.supabase.co/functions/v1/gh-proxy/WSZH-ShortageStore%20Setup%205.15.15.exe
-    sha512: xdDG1R4oVhp3eI0LsX5d/2EHScAxKyKlKv+SaF8Qxlx8R1XAQgdCm+qbHV8UhiUioUa7f1p0fiGBynqRQDIh4A==
-    size: 97662103
-path: https://qswpgnnedqvuegwfbprd.supabase.co/functions/v1/gh-proxy/WSZH-ShortageStore%20Setup%205.15.15.exe
-sha512: xdDG1R4oVhp3eI0LsX5d/2EHScAxKyKlKv+SaF8Qxlx8R1XAQgdCm+qbHV8UhiUioUa7f1p0fiGBynqRQDIh4A==
-releaseDate: '2026-11-12T06:43:14.850Z'
+  - url: WSZH-ShortageStore Setup 5.15.19.exe
+    sha512: AtiWYDsfZTYSGNgHBr86U3o0ZEgK2ZpCJzbjF9JNZqfWamfvARN5igBmykm5HfS9qWI00ZcbCF4Hb06Kyu35kw==
+    size: 97660377
+path: WSZH-ShortageStore Setup 5.15.19.exe
+sha512: AtiWYDsfZTYSGNgHBr86U3o0ZEgK2ZpCJzbjF9JNZqfWamfvARN5igBmykm5HfS9qWI00ZcbCF4Hb06Kyu35kw==
+releaseDate: '2026-11-13T02:28:50.111Z'

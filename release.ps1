@@ -1,4 +1,4 @@
-# ========== 一键打包发布脚本 v5.15.6 ==========
+﻿# ========== 一键打包发布脚本 v5.15.6 ==========
 # 功能：Electron 打包 → 三件套进 deploy/releases/ → Cloudflare Pages 部署
 # 版本号统一来源：package.json（发布前先改这里）
 # 用法：右键 → 使用 PowerShell 运行，或在 PowerShell 里执行 .\release.ps1
@@ -57,19 +57,45 @@ $files | ForEach-Object { Write-Host "    $($_.Name)  ($([math]::Round($_.Length
 
 # ---------- 3. Cloudflare Pages 部署 ----------
 Write-Step "3. Cloudflare Pages 部署"
-if (-not (Get-Command wrangler -ErrorAction SilentlyContinue)) {
-    Write-Host "  ⚠️  wrangler 未安装，跳过 Pages 部署" -ForegroundColor Yellow
-    Write-Host "     手动部署: npm i -g wrangler && wrangler pages deploy deploy --project-name=wszhyy" -ForegroundColor DarkGray
-} else {
-    $wranglerOut = & wrangler pages deploy deploy --project-name=wszhyy 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "  ⚠️  wrangler 部署失败 (EXIT=$LASTEXITCODE)" -ForegroundColor Yellow
-        Write-Host "     错误信息:" -ForegroundColor DarkGray
-        Write-Host $wranglerOut -ForegroundColor DarkGray
+# Pages 单文件上限 25 MiB：部署前把 .exe 及超限文件临时移出 deploy，部署结束（含失败）在 finally 里原样移回
+$deployDir = Join-Path $projectRoot "deploy"
+$stashDir = Join-Path $env:TEMP ("wszh_deploy_stash_" + (Get-Date -Format "yyyyMMddHHmmss"))
+$stashItems = @()
+try {
+    Get-ChildItem $deployDir -Recurse -File |
+        Where-Object { $_.Extension -eq '.exe' -or $_.Length -gt 25MB } |
+        ForEach-Object {
+            $rel = $_.FullName.Substring($deployDir.Length).TrimStart('\')
+            $dst = Join-Path $stashDir $rel
+            New-Item -ItemType Directory -Force -Path (Split-Path $dst -Parent) | Out-Null
+            Move-Item -LiteralPath $_.FullName -Destination $dst -Force
+            $stashItems += [pscustomobject]@{ Src = $_.FullName; Dst = $dst }
+            Write-Host "  📤 部署前移出: $rel ($([math]::Round($_.Length / 1MB, 1)) MB)" -ForegroundColor DarkGray
+        }
+
+    if (-not (Get-Command wrangler -ErrorAction SilentlyContinue)) {
+        Write-Host "  ⚠️  wrangler 未安装，跳过 Pages 部署" -ForegroundColor Yellow
+        Write-Host "     手动部署: npm i -g wrangler && wrangler pages deploy deploy --project-name=wszhyy" -ForegroundColor DarkGray
     } else {
-        Write-OK "Pages 部署完成"
-        Write-Host $wranglerOut -ForegroundColor Gray
+        $wranglerOut = & wrangler pages deploy deploy --project-name=wszhyy 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "  ⚠️  wrangler 部署失败 (EXIT=$LASTEXITCODE)" -ForegroundColor Yellow
+            Write-Host "     错误信息:" -ForegroundColor DarkGray
+            Write-Host $wranglerOut -ForegroundColor DarkGray
+        } else {
+            Write-OK "Pages 部署完成"
+            Write-Host $wranglerOut -ForegroundColor Gray
+        }
     }
+} finally {
+    foreach ($it in $stashItems) {
+        if (Test-Path -LiteralPath $it.Dst) {
+            New-Item -ItemType Directory -Force -Path (Split-Path $it.Src -Parent) | Out-Null
+            Move-Item -LiteralPath $it.Dst -Destination $it.Src -Force
+        }
+    }
+    if ($stashItems.Count -gt 0) { Write-Host "  📥 已移回 $($stashItems.Count) 个超限文件" -ForegroundColor DarkGray }
+    if (Test-Path -LiteralPath $stashDir) { Remove-Item -LiteralPath $stashDir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 # ---------- 完成 ----------

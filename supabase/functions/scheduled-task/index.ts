@@ -8,6 +8,8 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import sql from "https://esm.sh/mssql@9";
 // 【关键】import 共享 FIFO 逻辑，保证与 query-shortage-data 判定结果完全一致
 import { runFIFO, toBjDate, isPurchaseEligible, queryPurchaseInPool } from "../_shared/fifo.ts";
+// 【2026-11-13】配送满足判定与 query-shortage-data 同一口径（唯一来源）
+import { computeD } from "../_shared/deliveryD.ts";
 
 // ========== 环境变量配置 ==========
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
@@ -40,8 +42,9 @@ async function getPool(dbName: string = SQL_SERVER_DB): Promise<sql.ConnectionPo
   const existing = poolCache.get(cacheKey);
   if (existing) { existing.lastUsed = now; return existing.pool; }
   const cfg = { ...sqlConfig, database: dbName };
-  const pool = new sql.ConnectionPool(cfg);
-  await pool.connect();
+  // 【2026-11-13 修复】改用 sql.connect（与 query-shortage-data / test-sql-connection 同一方式）
+  // 原 new sql.ConnectionPool(cfg).connect() 在本 Edge 运行时会 60s 连接超时，导致夜间任务从未写库
+  const pool = await sql.connect(cfg);
   poolCache.set(cacheKey, { pool, lastUsed: Date.now(), inUse: false });
   return pool;
 }
@@ -72,7 +75,7 @@ function checkSecret(req: Request): boolean {
 }
 
 // ========== 核心自动判定：用共享 runFIFO（新口径，每条独立 anchor）==========
-async function preciseAutoDetectStatusV2() {
+async function preciseAutoDetectStatusV2(dryRun = false) {
   const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
   const pool = await getPool();
   try {
@@ -114,10 +117,10 @@ async function preciseAutoDetectStatusV2() {
     // Step 3: 调共享 runFIFO（新口径，每条 report 独立 anchor）
     const fifoRes = runFIFO(pendingReports as any[], purchaseByCode, true, fifoDoneReports as any[]);
 
-    // Step 4: 批量 UPDATE 判定完成的 reports
+    // Step 4: 批量 UPDATE 判定完成的 reports（dryRun 只统计不写）
     let updated = 0;
     const remark = '自动判定：仓库采购入库满足（FIFO 先上报先满足）';
-    if (fifoRes.toCompleteIds.length > 0) {
+    if (!dryRun && fifoRes.toCompleteIds.length > 0) {
       const { error: updErr } = await supabase.from("reports").update({
         replenish_status: '已完成',
         status_remark: remark,
@@ -142,7 +145,9 @@ async function preciseAutoDetectStatusV2() {
 
     return {
       success: true,
-      auto_completed: updated,
+      auto_completed: dryRun ? fifoRes.toCompleteIds.length : updated,
+      dry_run: dryRun,
+      would_complete_ids: fifoRes.toCompleteIds,
       total_checked: pendingReports.length,
       details: fifoRes.details,
     };
@@ -151,16 +156,82 @@ async function preciseAutoDetectStatusV2() {
   }
 }
 
+// ========== 配送满足归档（与 query-shortage-data 同一口径）==========
+// 判定：D（本单窗口内 704 出库量）≥ 本单需求 → 已配送；终态（已完成/已配送/已关闭/厂家断货）不覆盖
+async function autoDeliverSatisfied(pool: any, supabase: any, dryRun = false) {
+  const SELECT = "id, product_code, store_id, store_name, demand_quantity, created_at, replenish_status, status_remark";
+  const targets: any[] = [];
+  for (let from = 0; from < 20000; from += 1000) {
+    const { data, error } = await supabase
+      .from("reports")
+      .select(SELECT)
+      .eq("order_type", "缺货订购")
+      .gt("demand_quantity", 0)
+      .not("replenish_status", "in", "(已完成,已配送,已关闭,厂家断货)")
+      .order("id", { ascending: true })
+      .range(from, from + 999);
+    if (error) throw error;
+    if (!data || data.length === 0) break;
+    targets.push(...data);
+    if (data.length < 1000) break;
+  }
+  if (targets.length === 0) return { checked: 0, satisfied: 0, updated: 0, items: [] };
+
+  const dRes = await computeD(pool, supabase, targets.map((t: any) => Number(t.id)));
+  const toUpgrade: number[] = [];
+  const items: any[] = [];
+  for (const t of targets) {
+    const w = dRes.windows[String(t.id)];
+    if (!w || w.demand <= 0) continue;
+    const delivered = dRes.values[String(t.id)] ?? 0;
+    if (delivered < w.demand) continue;
+    toUpgrade.push(Number(t.id));
+    items.push({
+      id: Number(t.id), product_code: t.product_code, store_name: t.store_name,
+      since: w.since, until: w.until, demand: w.demand, D: delivered,
+      status: t.replenish_status, remark: t.status_remark || ''
+    });
+  }
+
+  let updated = 0;
+  if (!dryRun && toUpgrade.length > 0) {
+    const now = new Date().toISOString();
+    for (let i = 0; i < toUpgrade.length; i += 500) {
+      const batch = toUpgrade.slice(i, i + 500);
+      const { error } = await supabase.from("reports").update({
+        replenish_status: "已配送",
+        status_remark: "自动判定：配送已满足（本单配送量≥需求）",
+        status_changed_at: now,
+        status_changed_by: "系统自动"
+      }).in("id", batch)
+        .not("replenish_status", "in", "(已完成,已配送,已关闭,厂家断货)");
+      if (error) throw error;
+      updated += batch.length;
+    }
+  }
+
+  return { checked: targets.length, satisfied: toUpgrade.length, updated, items };
+}
+
 // ========== full_sync：完整同步入口 ==========
-async function fullSync() {
+async function fullSync(dryRun = false) {
   const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
   const pool = await getPool();
   const now = new Date().toISOString();
   try {
-    // Step 1: 跑 FIFO 自动判定
-    const detectResult = await preciseAutoDetectStatusV2();
+    // Step 1: 跑 FIFO 自动判定（采购入库满足 → 已完成）
+    const detectResult = await preciseAutoDetectStatusV2(dryRun);
 
-    // Step 2: 90 天超期自动关闭
+    // Step 2: 配送满足归档（D ≥ 需求 → 已配送），与 FIFO 同一套口径
+    let deliverResult: any = { checked: 0, satisfied: 0, updated: 0, items: [] };
+    try {
+      deliverResult = await autoDeliverSatisfied(pool, supabase, dryRun);
+    } catch (dErr: any) {
+      console.error('[full_sync] 配送满足归档失败:', dErr?.message || dErr);
+      deliverResult = { error: dErr?.message || String(dErr) };
+    }
+
+    // Step 3: 90 天超期自动关闭（dryRun 只统计不写）
     const cutoff = new Date(Date.now() - 90 * 24 * 3600 * 1000).toISOString();
     const { data: expired, error: eErr } = await supabase
       .from("reports")
@@ -169,7 +240,9 @@ async function fullSync() {
       .lt("created_at", cutoff)
       .in("replenish_status", ["待处理", "已订购", "待付款", "已到货"]);
     let closedCount = 0;
-    if (!eErr && expired && expired.length > 0) {
+    if (dryRun) {
+      closedCount = (!eErr && expired) ? expired.length : 0;
+    } else if (!eErr && expired && expired.length > 0) {
       const ids = expired.map((r: any) => r.id);
       // v5.15.14 终态白名单守卫：只允许关闭 待处理/已订购/待付款/已到货
       // 已关闭、厂家断货 必须原样保留；已完成(=已入库) 不在 90 天关闭范围内（等门店重新上报）
@@ -177,6 +250,7 @@ async function fullSync() {
         replenish_status: '已关闭',
         status_remark: '90天超期自动关闭',
         status_changed_at: now,
+        status_changed_by: '系统自动',
         close_reason: '90天超期未处理',
       }).in("id", ids)
         .in("replenish_status", ["待处理", "已订购", "待付款", "已到货"]);
@@ -185,7 +259,12 @@ async function fullSync() {
 
     return {
       success: true,
+      dry_run: dryRun,
       auto_completed: detectResult.auto_completed,
+      would_complete_ids: detectResult.would_complete_ids || [],
+      delivered_satisfied: deliverResult.satisfied ?? 0,
+      delivered_updated: deliverResult.updated ?? 0,
+      delivered_items: deliverResult.items || [],
       closed_expired: closedCount,
       details: detectResult.details,
       ran_at: now,
@@ -206,7 +285,7 @@ serve(async (req) => {
   }
   const { action } = reqBody;
 
-  const PUBLIC_ACTIONS = ["health", "debug_check_code", "run_detect_only"];
+  const PUBLIC_ACTIONS = ["health", "debug_check_code", "run_detect_only", "db_ping"];
   if (!PUBLIC_ACTIONS.includes(action || "") && !checkSecret(req)) {
     return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } });
   }
@@ -215,19 +294,57 @@ serve(async (req) => {
     let result: any;
     switch (action) {
       case "health": {
-        result = { ok: true, ts: new Date().toISOString(), version: "v4.0-shared-fifo" };
+        result = { ok: true, ts: new Date().toISOString(), version: "v4.1-fullsync-d" };
         break;
       }
       case "debug_check_code": {
         result = { ok: true, ts: new Date().toISOString(), msg: "scheduled-task alive (uses _shared/fifo.ts new per-report anchor)" };
         break;
       }
+      case "db_ping": {
+        // 只读连通性探针：用短超时对比 env 配置与硬编码配置
+        const out: any = { ts: new Date().toISOString() };
+        const t0 = Date.now();
+        try {
+          const p = await sql.connect({ ...sqlConfig, connectionTimeout: 8000, pool: { max: 1, min: 0 } });
+          await p.request().query("SELECT 1 AS ok");
+          out.via_env_ms = Date.now() - t0; out.env_connect = "ok";
+        } catch (e: any) { out.env_connect = "fail"; out.env_error = e?.message || String(e); }
+        const t2 = Date.now();
+        try {
+          const p3 = await sql.connect({
+            server: "221.6.168.13", port: 1311,
+            user: SQL_SERVER_USER, password: SQL_SERVER_PWD, database: "RQZT",
+            connectionTimeout: 5000, requestTimeout: 15000,
+            options: { encrypt: false, trustServerCertificate: true },
+          });
+          await p3.request().query("SELECT 1 AS ok");
+          out.via_hardcoded_ms = Date.now() - t2; out.hardcoded = "ok";
+        } catch (e: any) { out.hardcoded = "fail"; out.hardcoded_error = e?.message || String(e); }
+        out.env = { host: SQL_SERVER_HOST, port: SQL_SERVER_PORT, db: SQL_SERVER_DB, user_set: !!SQL_SERVER_USER, pwd_set: !!SQL_SERVER_PWD };
+        // 出网探针：HTTP + 裸 TCP，判断是否整体出网异常
+        try {
+          const t3 = Date.now();
+          const rr = await fetch("https://example.com", { signal: AbortSignal.timeout(8000) });
+          out.http_example = { status: rr.status, ms: Date.now() - t3 };
+        } catch (e: any) { out.http_example = { error: e?.message || String(e) }; }
+        try {
+          const t4 = Date.now();
+          const conn = await Deno.connect({ hostname: "221.6.168.13", port: 1311 });
+          out.tcp_sql = { ok: true, ms: Date.now() - t4 };
+          try { conn.close(); } catch {}
+        } catch (e: any) { out.tcp_sql = { ok: false, error: e?.message || String(e) }; }
+        result = out;
+        break;
+      }
       case "run_detect_only": {
-        result = await preciseAutoDetectStatusV2();
+        // 默认只读预演；需要写入时显式传 confirm_write:true
+        result = await preciseAutoDetectStatusV2(reqBody.dry_run !== false && reqBody.confirm_write !== true);
         break;
       }
       case "full_sync": {
-        result = await fullSync();
+        // 默认写库（定时任务）；手动预演传 dry_run:true
+        result = await fullSync(reqBody.dry_run === true);
         break;
       }
       default: {

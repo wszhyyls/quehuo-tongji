@@ -859,8 +859,9 @@ async function queryPurchaseDetails(
 
 async function preciseAutoDetectStatusV2(
   pool: sql.ConnectionPool,
-  supabaseClient: any
-): Promise<{ detected: number; details: string[]; completedCodes: string[]; completedCount: number }> {
+  supabaseClient: any,
+  dryRun = false
+): Promise<{ detected: number; details: string[]; completedCodes: string[]; completedCount: number; toCompleteIds: string[]; wouldRevert: number }> {
   const details: string[] = [];
   const now = new Date().toISOString();
   try {
@@ -892,7 +893,7 @@ async function preciseAutoDetectStatusV2(
     const activeCodes = [...new Set(allItems.map((r: any) => r.product_code).filter(Boolean))];
     details.push(`待检测商品: ${activeCodes.length} 个`);
     if (activeCodes.length === 0) {
-      return { detected: 0, details, completedCodes: [], completedCount: 0 };
+      return { detected: 0, details, completedCodes: [], completedCount: 0, toCompleteIds: [], wouldRevert: 0 };
     }
 
     // ====== Step 2: 批量查全部商品的采购入库明细（一次性 SQL，和 scheduled-task 完全一致）======
@@ -913,7 +914,7 @@ async function preciseAutoDetectStatusV2(
     } catch (e: any) {
       console.error('[preciseAutoDetectV2] 批量采购入库查询失败:', e?.message || e);
       details.push('⚠ SQL异常跳过全部判定');
-      return { detected: 0, details, completedCodes: [], completedCount: 0 };
+      return { detected: 0, details, completedCodes: [], completedCount: 0, toCompleteIds: [], wouldRevert: 0 };
     }
 
     // ====== Step 3: 调用共享 runFIFO（和 scheduled-task 完全一致的核心算法）======
@@ -955,6 +956,7 @@ async function preciseAutoDetectStatusV2(
         const r = allItems.find(x => x.id === id);
         if (r) newlyCompletedCodes.add(r.product_code);
       }
+      if (!dryRun) {
       // 按 remark 分组
       const idsByRemark: Record<string, string[]> = {};
       for (const id of toCompleteIds) {
@@ -984,6 +986,8 @@ async function preciseAutoDetectStatusV2(
         } catch (_) {}
         try { await supabaseClient.from("store_notifications").update({ notified_at: null }).eq("product_code", code); } catch (_) {}
       }
+      }
+      if (dryRun) completedCount = toCompleteIds.length;
     }
 
     details.push(`FIFO 扣减完成: ${completedCount} 条 report`);
@@ -991,6 +995,7 @@ async function preciseAutoDetectStatusV2(
     // ====== Step 5: 30 天超时回退（采购已够则不回退的保护直接来自 fifoRes.purchaseEnoughMap）======
     const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
     let revertedCount = 0;
+    let wouldRevert = 0;
     const nowTs = Date.now();
     for (const r of allItems) {
       const s = r.replenish_status;
@@ -999,6 +1004,7 @@ async function preciseAutoDetectStatusV2(
       if (!changedAt || (nowTs - changedAt) < THIRTY_DAYS_MS) continue;
       // 采购已够就不回退（共享 runFIFO 返回的 purchaseEnoughMap 已用相同锚点规则计算）
       if (purchaseEnoughMap[r.product_code]) continue;
+      if (dryRun) { wouldRevert++; continue; }
       try {
         const { error: revErr } = await supabaseClient.from("reports").update({
           replenish_status: '待处理',
@@ -1013,11 +1019,95 @@ async function preciseAutoDetectStatusV2(
       details.push(`超时回退: ${revertedCount} 条(30天未到货) → 待处理`);
     }
 
-    return { detected: completedCount, details, completedCodes: [...newlyCompletedCodes], completedCount };
+    return { detected: completedCount, details, completedCodes: [...newlyCompletedCodes], completedCount, toCompleteIds: toCompleteIds.map(String), wouldRevert };
   } catch (err) {
     console.error("[preciseAutoDetectV2] 错误:", err);
-    return { detected: 0, details: [String(err)], completedCodes: [], completedCount: 0 };
+    return { detected: 0, details: [String(err)], completedCodes: [], completedCount: 0, toCompleteIds: [], wouldRevert: 0 };
   }
+}
+
+// ========== 配送满足自动归档（已订购/待处理/已到货/待付款 → 已配送）==========
+// 2026-11-12 口径（用户拍板）：某条 report 自己的 D（按上报日分段）≥ 本单需求，
+// 说明这张单的配送已经满足，应离开订购列表、进入已完成列表。
+// 之前的缺口：D 只用于「已完成 → 已配送」升级（upgrade_to_delivered），
+// 非终态单（已订购/待处理…）永远不会因配送满足而归档，需求明细里就会一直挂着已满足的老单。
+// 注意：默认 dry_run=true（只读），只有显式传 dry_run=false 才写库。
+async function autoDeliverSatisfied(
+  pool: any,
+  supabaseClient: any,
+  opts: { reportIds?: number[]; dryRun?: boolean } = {}
+): Promise<{ checked: number; satisfied: number; updated: number; items: any[] }> {
+  const dryRun = opts.dryRun !== false;
+  const ids = [...new Set((opts.reportIds || []).map(n => Number(n)).filter(n => n > 0))];
+  const SELECT = "id, product_code, store_id, store_name, demand_quantity, created_at, replenish_status, status_remark";
+  const targets: any[] = [];
+
+  if (ids.length > 0) {
+    for (let i = 0; i < ids.length; i += 200) {
+      const batch = ids.slice(i, i + 200);
+      const { data, error } = await supabaseClient
+        .from("reports")
+        .select(SELECT)
+        .eq("order_type", "缺货订购")
+        .gt("demand_quantity", 0)
+        .not("replenish_status", "in", "(已完成,已配送,已关闭,厂家断货)")
+        .in("id", batch);
+      if (error) throw error;
+      targets.push(...(data || []));
+    }
+  } else {
+    for (let from = 0; from < 20000; from += 1000) {
+      const { data, error } = await supabaseClient
+        .from("reports")
+        .select(SELECT)
+        .eq("order_type", "缺货订购")
+        .gt("demand_quantity", 0)
+        .not("replenish_status", "in", "(已完成,已配送,已关闭,厂家断货)")
+        .order("id", { ascending: true })
+        .range(from, from + 999);
+      if (error) throw error;
+      if (!data || data.length === 0) break;
+      targets.push(...data);
+      if (data.length < 1000) break;
+    }
+  }
+
+  if (targets.length === 0) return { checked: 0, satisfied: 0, updated: 0, items: [] };
+
+  const dRes = await computeD(pool, supabaseClient, targets.map((t: any) => Number(t.id)));
+  const toUpgrade: number[] = [];
+  const items: any[] = [];
+  for (const t of targets) {
+    const w = dRes.windows[String(t.id)];
+    if (!w || w.demand <= 0) continue;      // 门店未映射/窗口缺失 → 无法统计，保持原状
+    const delivered = dRes.values[String(t.id)] ?? 0;
+    if (delivered < w.demand) continue;
+    toUpgrade.push(Number(t.id));
+    items.push({
+      id: Number(t.id), product_code: t.product_code, store_name: t.store_name,
+      since: w.since, until: w.until, demand: w.demand, D: delivered,
+      status: t.replenish_status, remark: t.status_remark || ''
+    });
+  }
+
+  let updated = 0;
+  if (!dryRun && toUpgrade.length > 0) {
+    const now = new Date().toISOString();
+    for (let i = 0; i < toUpgrade.length; i += 500) {
+      const batch = toUpgrade.slice(i, i + 500);
+      const { error } = await supabaseClient.from("reports").update({
+        replenish_status: "已配送",
+        status_remark: "自动判定：配送已满足（本单配送量≥需求）",
+        status_changed_at: now,
+        status_changed_by: "系统自动"
+      }).in("id", batch)
+        .not("replenish_status", "in", "(已完成,已配送,已关闭,厂家断货)");
+      if (error) throw error;
+      updated += batch.length;
+    }
+  }
+
+  return { checked: targets.length, satisfied: toUpgrade.length, updated, items };
 }
 
 // 查询活跃商品的仓库库存（krec='3'）、门店库存（krec<>'3'）和在途数量，批量返回
@@ -1418,6 +1508,30 @@ function formatDate(dateStr: string): string {
   } catch { return dateStr; }
 }
 
+// ========== 连点防重（2026-11-12 新增）==========
+// reports.created_at 存的是 UTC 无时区时间，这里统一按北京时间出「X 月 X 日」
+function formatBeijingMonthDay(dateStr: string): string {
+  try {
+    const raw = String(dateStr).replace(' ', 'T');
+    const iso = /(Z|[+-]\d{2}:?\d{2})$/.test(raw) ? raw : raw + 'Z';
+    const d = new Date(new Date(iso).getTime() + 8 * 3600 * 1000);
+    if (isNaN(d.getTime())) return String(dateStr).substring(0, 10);
+    return `${d.getUTCMonth() + 1} 月 ${d.getUTCDate()} 日`;
+  } catch { return String(dateStr).substring(0, 10); }
+}
+
+function buildDedupMessage(row: any): string {
+  const day = row?.created_at ? formatBeijingMonthDay(row.created_at) : '此前';
+  return `上报成功，已合并为 ${day} 的那条上报`;
+}
+
+// restore_reports 专用：按原始 id 生成确定性 UUID，重复执行恢复不会产生重复行
+function restoreRequestId(id: number | string): string {
+  const n = Number(id);
+  const hex = (Number.isFinite(n) ? Math.abs(Math.trunc(n)) : 0).toString(16).padStart(12, '0').slice(-12);
+  return `00000000-0000-4000-8000-${hex}`;
+}
+
 serve(async (req) => {
   // 连接池预热（首次请求时自动触发）
   warmupPools();
@@ -1451,7 +1565,7 @@ serve(async (req) => {
       'delete_new_product', 'set_actual_order_qty', 'mark_store_completed',
       'restore_reports', 'backfill_status_time', 'sync_product_cache',
       'sync_inventory_incremental', 'auto_detect_status', 'sync_integration',
-      'check_single_product',
+      'check_single_product', 'auto_deliver_satisfied', 'nightly_sync',
       'batch_authorize', 'authorize_device', 'revoke_device', 'clear_all_device_auth',
       'approve_report', 'unbind_device', 'add_employee', 'toggle_employee',
       'update_employee_password', 'reset_employee_password', 'add_admin_user',
@@ -2954,7 +3068,20 @@ serve(async (req) => {
             autoDetectDetails = [String(detectErr)];
           }
 
-          result = { success: true, message: `完成判定：${completedPairCount} 个商品已自动完成（配送口径升级改由「配送待办」按钮单独触发）`, synced_products: 0, auto_detected: autoDetectCount, detect_details: autoDetectDetails };
+          // ★ 2026-11-12：FIFO 判定后，按 D 口径把「本单配送已满足」的非终态单直接归档为已配送
+          //   覆盖两类：本次 FIFO 刚判成已完成的单；历史遗留的已订购/待处理/已到货/待付款单
+          let autoDelivered = 0;
+          let autoDeliverItems: any[] = [];
+          try {
+            const dRes = await autoDeliverSatisfied(pool, supabase, { dryRun: false });
+            autoDelivered = dRes.updated;
+            autoDeliverItems = dRes.items || [];
+          } catch (dErr: any) {
+            console.error('[sync_with_auto_status] 配送满足归档失败:', dErr);
+            autoDetectDetails.push('配送满足归档失败: ' + (dErr?.message || String(dErr)));
+          }
+
+          result = { success: true, message: `完成判定：${completedPairCount} 个商品已自动完成；配送满足归档 ${autoDelivered} 条`, synced_products: 0, auto_detected: autoDetectCount, auto_delivered: autoDelivered, auto_delivered_items: autoDeliverItems, detect_details: autoDetectDetails };
 
           // ★ 已移除自调用 upgrade_to_delivered：一键同步只做入库判定，
           // 配送口径升级（已完成→已配送）改由用户点「配送待办」按钮单独触发，
@@ -2964,6 +3091,54 @@ serve(async (req) => {
           throw e1;
         }
         releasePool(pool);
+        break;
+      }
+
+      // ========== 夜间全量同步（cron 专用）：FIFO → 配送满足 → 90天关闭 ==========
+      // 2026-11-13：scheduled-task 所在运行时的出网到 SQL Server 被限（TCP 超时），
+      // 夜间任务改走本函数（连接池常驻可用），口径与 scheduled-task full_sync 完全一致
+      case "nightly_sync": {
+        const pool = await getPool();
+        try {
+          const dryRun = params?.dry_run === true;
+          const now = new Date().toISOString();
+          // Step 1: FIFO 采购入库满足 → 已完成
+          const detectR = await preciseAutoDetectStatusV2(pool, supabase, dryRun);
+          // Step 2: 配送满足 → 已配送
+          let dRes: any = { checked: 0, satisfied: 0, updated: 0, items: [] };
+          try { dRes = await autoDeliverSatisfied(pool, supabase, { dryRun }); }
+          catch (e: any) { dRes = { error: e?.message || String(e) }; }
+          // Step 3: 90 天超期自动关闭（终态白名单守卫）
+          const cutoff = new Date(Date.now() - 90 * 24 * 3600 * 1000).toISOString();
+          const { data: expired, error: eErr } = await supabase
+            .from("reports").select("id")
+            .eq("order_type", "缺货订购").lt("created_at", cutoff)
+            .in("replenish_status", ["待处理", "已订购", "待付款", "已到货"]);
+          let closed = 0;
+          if (!eErr && expired && expired.length > 0) {
+            if (dryRun) closed = expired.length;
+            else {
+              const ids = expired.map((r: any) => r.id);
+              const { error } = await supabase.from("reports").update({
+                replenish_status: '已关闭',
+                status_remark: '90天超期自动关闭',
+                status_changed_at: now,
+                status_changed_by: '系统自动',
+                close_reason: '90天超期未处理',
+              }).in("id", ids)
+                .in("replenish_status", ["待处理", "已订购", "待付款", "已到货"]);
+              if (!error) closed = ids.length;
+            }
+          }
+          result = {
+            success: true, dry_run: dryRun, ran_at: now,
+            fifo_completed: detectR.completedCount, fifo_ids: detectR.toCompleteIds,
+            would_revert_30d: detectR.wouldRevert,
+            delivered_satisfied: dRes.satisfied ?? 0, delivered_updated: dRes.updated ?? 0,
+            delivered_items: dRes.items || [], closed_expired: closed,
+            detect_details: detectR.details,
+          };
+        } finally { releasePool(pool); }
         break;
       }
 
@@ -5040,28 +5215,23 @@ serve(async (req) => {
         
         const storeId = reportData.store_id as string;
         const productCode = reportData.product_code as string;
-        
-        // 重复上报检测（同门店+同商品，一周期只允许一次：存在未完成上报即拦截）
-        if (storeId && productCode && reportData.order_type === '缺货订购') {
-          const { data: existing } = await supabase
-            .from("reports")
-            .select("id, replenish_status, created_at, settled_at")
-            .eq("store_id", storeId)
-            .eq("product_code", productCode)
-            .eq("order_type", "缺货订购")
-            .neq("replenish_status", "已完成")
-            .is("settled_at", null)
-            .order("created_at", { ascending: false })
-            .limit(1);
 
-          if (existing && existing.length > 0) {
-            const prev = existing[0];
-            return new Response(JSON.stringify({
-              success: false, 
-              error: "该商品已于 " + formatDate(prev.created_at) + " 上报过，状态为「" + (prev.replenish_status || '待处理') + "」，本周期请勿重复上报"
-            }), { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } });
-          }
-        }
+        // ========== 连点防重（2026-11-12）==========
+        // 客户端请求号：前端每次提交生成一个 UUID，重试复用；老客户端没传则服务端补一个
+        const rawRequestId = reportData.client_request_id;
+        delete (reportData as any).client_request_id;
+        const clientRequestId = (typeof rawRequestId === 'string' && /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(rawRequestId))
+          ? rawRequestId
+          : crypto.randomUUID();
+        (reportData as any).client_request_id = clientRequestId;
+
+        // 门店已二次确认「仍要重复上报」（30 天内有未终态单时由弹窗回传）
+        const duplicateConfirmed = reportData.duplicate_confirmed === true || reportData.duplicate_confirmed === 'true';
+        delete (reportData as any).duplicate_confirmed;
+        (reportData as any).duplicate_confirmed = duplicateConfirmed;
+
+        // 30 天内未终态单的拦截、5 秒内同内容合并、请求号幂等
+        // 统一由数据库触发器 fn_reports_dedupe_guard 在同一事务内完成（含咨询锁）
         
         // A：补全商品基础信息——用 product_cache 的标准名称(FullName)覆盖，
         // 堵住门店端旧缓存带来的「品名(品牌)」后缀（如「阿莫西林胶囊（葵花）」）
@@ -5088,8 +5258,87 @@ serve(async (req) => {
           .insert([reportData])
           .select();
         
-        if (error) throw error;
-        result = { inserted: true, data: inserted?.[0] };
+        if (error) {
+          // 请求号撞上已存在那条（并发双击 / 客户端重试）
+          if ((error as any).code === '23505') {
+            const { data: existed } = await supabase
+              .from("reports").select("*")
+              .eq("client_request_id", clientRequestId)
+              .maybeSingle();
+            result = existed
+              ? { inserted: false, deduped: true, data: existed, message: buildDedupMessage(existed) }
+              : { inserted: false, deduped: true, data: null, message: "该上报已存在，已合并" };
+            break;
+          }
+
+          // 30 天内存在未终态单，且门店没有确认「仍要重复上报」
+          const errText = `${(error as any).message || ''} ${(error as any).details || ''}`;
+          if (errText.includes('DUPLICATE_OPEN_REPORT')) {
+            let dup: any = null;
+            try { dup = JSON.parse((error as any).details); } catch (_) { dup = null; }
+            if (!dup) {
+              const { data: openRows } = await supabase
+                .from("reports")
+                .select("id, created_at, reporter_name, demand_quantity, replenish_status")
+                .eq("store_id", storeId)
+                .eq("product_code", productCode)
+                .not("replenish_status", "in", '("已完成","已关闭","厂家断货")')
+                .is("settled_at", null)
+                .order("created_at", { ascending: false })
+                .limit(1);
+              dup = openRows?.[0] || null;
+            }
+            return new Response(JSON.stringify({
+              success: false,
+              code: 'DUPLICATE_OPEN_REPORT',
+              error: '该品种 30 天内有未完成的同品种上报，请确认是否仍要重复上报',
+              duplicate: dup ? {
+                id: dup.id,
+                report_date: dup.report_date || (dup.created_at ? String(dup.created_at).substring(0, 10) : ''),
+                report_month_day: dup.created_at ? formatBeijingMonthDay(dup.created_at) : '',
+                reporter_name: dup.reporter_name || '',
+                demand_quantity: dup.demand_quantity,
+                replenish_status: dup.replenish_status || '待处理'
+              } : null
+            }), { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+          }
+          throw error;
+        }
+
+        // 触发器静默合并（请求号已存在 / 同内容重复提交）：返回被合并的那条
+        if (!inserted || inserted.length === 0) {
+          const { data: byRequestId } = await supabase
+            .from("reports").select("*")
+            .eq("client_request_id", clientRequestId)
+            .maybeSingle();
+          let merged: any = byRequestId || null;
+          if (!merged && storeId && productCode) {
+            // 同内容匹配不限时间：门店/商品/需求/库存/备注/紧急度/上报人完全一致
+            const { data: candidates } = await supabase
+              .from("reports").select("*")
+              .eq("store_id", storeId)
+              .eq("product_code", productCode)
+              .eq("demand_quantity", demandQty)
+              .order("created_at", { ascending: false })
+              .limit(20);
+            const norm = (v: any) => (v === null || v === undefined) ? '' : String(v);
+            merged = (candidates || []).find((r: any) =>
+              norm(r.current_stock) === norm(reportData.current_stock) &&
+              norm(r.remark) === norm(reportData.remark) &&
+              norm(r.urgency_level) === norm(reportData.urgency_level) &&
+              norm(r.reporter_name) === norm(reportData.reporter_name)
+            ) || null;
+          }
+          result = {
+            inserted: false,
+            deduped: true,
+            data: merged,
+            message: merged ? buildDedupMessage(merged) : "上报成功，已合并为已有的那条上报"
+          };
+          break;
+        }
+
+        result = { inserted: true, data: inserted[0] };
         break;
       }
 
@@ -5792,6 +6041,26 @@ serve(async (req) => {
         }
         break;
       }
+      // ========== 写操作：配送满足自动归档（非终态 → 已配送）==========
+      // params: { report_ids?: number[], dry_run?: boolean }
+      // dry_run 默认 true（只读）；只有显式 dry_run=false 才更新 reports
+      case "auto_deliver_satisfied": {
+        const pool = await getPool();
+        try {
+          const dryRun = params?.dry_run !== false;
+          const reportIds = Array.isArray(params?.report_ids)
+            ? params.report_ids.map((n: any) => Number(n)).filter((n: number) => n > 0)
+            : undefined;
+          const r = await autoDeliverSatisfied(pool, supabase, { reportIds, dryRun });
+          result = { success: true, dry_run: dryRun, ...r };
+        } catch (e: any) {
+          console.error('[auto_deliver_satisfied] 失败:', e);
+          result = { success: false, error: e?.message || String(e) };
+        } finally {
+          releasePool(pool);
+        }
+        break;
+      }
       // ========== DEBUG: 查单/多商品采购入库明细（vBuySendSumDetail）==========
       case "debug_purchase_trace": {
         const codesRaw = params?.codes as string[] | string | undefined;
@@ -6009,6 +6278,113 @@ serve(async (req) => {
           };
         } catch (e: any) {
           result = { success: false, error: e?.message || String(e), stack: e?.stack };
+        } finally { releasePool(pool); }
+        break;
+      }
+      // ========== 需求明细按单计算：每条 report 自己的可抵扣/缺口（只读，展示层用）==========
+      // 与 get_summary 的 FIFO 口径完全一致（per-report anchor + 已完成单先扣），
+      // 区别只是把结果落到每一条 report 上，供明细弹窗"每条上报一行"显示。
+      case "get_report_fifo_detail": {
+        const idsRaw = (params as any)?.report_ids;
+        const ids = (Array.isArray(idsRaw) ? idsRaw : []).map((n: any) => Number(n)).filter((n: number) => n > 0);
+        if (ids.length === 0) { result = { perReport: {} }; break; }
+        const { data: targets, error: tErr } = await supabase
+          .from("reports")
+          .select("id, product_code, demand_quantity, created_at, replenish_status, status_remark")
+          .in("id", ids);
+        if (tErr) { result = { success: false, error: tErr.message }; break; }
+        const codes = [...new Set((targets || []).map((r: any) => (r.product_code || '').trim()).filter(Boolean))] as string[];
+        if (codes.length === 0) { result = { perReport: {} }; break; }
+        const { data: codeRows, error: cErr } = await supabase
+          .from("reports")
+          .select("id, product_code, demand_quantity, created_at, replenish_status, status_remark")
+          .in("product_code", codes)
+          .eq("order_type", "缺货订购")
+          .gt("demand_quantity", 0)
+          .limit(5000);
+        if (cErr) { result = { success: false, error: cErr.message }; break; }
+
+        const pool = await getPool();
+        try {
+          const codesList = codes.map(c => `N'${c.replace(/'/g, "''")}'`).join(',');
+          const purchaseRes = await pool.request().query(`
+            SELECT v.usercode, vs.BillDate, ABS(vs.Qty) as qty
+            FROM ZHYYLS.dbo.vBuySendSumDetail vs WITH(NOLOCK)
+            JOIN ZHYYLS.dbo.Vptype v WITH(NOLOCK) ON v.rec = vs.PRec
+            WHERE vs.BillType = 34 AND vs.InKRec = '3' AND v.usercode IN (${codesList})
+          `);
+          const purchaseByCode: Record<string, Array<{ date: any; qty: number }>> = {};
+          for (const row of purchaseRes.recordset || []) {
+            const r = row as any;
+            const c = (r.usercode || '').trim();
+            if (!purchaseByCode[c]) purchaseByCode[c] = [];
+            purchaseByCode[c].push({ date: r.BillDate, qty: Number(r.qty || 0) });
+          }
+          const isTerminalStatus = (s: string) => ['已完成', '已配送', '已关闭', '厂家断货'].includes(s || '');
+          const perReport: Record<string, any> = {};
+          for (const code of codes) {
+            const rows = (codeRows || []).filter((r: any) => (r.product_code || '').trim() === code);
+            const poolEntries = (purchaseByCode[code] || [])
+              .map(p => ({ bill_date_bj: toBjDate(p.date), remain: Number(p.qty || 0) }))
+              .sort((a, b) => a.bill_date_bj.localeCompare(b.bill_date_bj));
+            const fifoDone = rows.filter((r: any) => r.replenish_status === '已完成' && (r.status_remark || '').includes('采购入库满足'));
+            const active = rows.filter((r: any) => !isTerminalStatus(r.replenish_status));
+            const events = ([] as any[])
+              .concat(active.map((r: any) => ({ r, done: false })))
+              .concat(fifoDone.map((r: any) => ({ r, done: true })))
+              .sort((a: any, b: any) => new Date(a.r.created_at).getTime() - new Date(b.r.created_at).getTime());
+            let blocked = false;
+            for (const ev of events) {
+              const r = ev.r;
+              const demand = Number(r.demand_quantity) || 0;
+              if (demand <= 0) continue;
+              const myAnchor = toBjDate(r.created_at);
+              let eligibleRemain = 0;
+              for (const pe of poolEntries) {
+                if (isPurchaseEligible(pe.bill_date_bj, myAnchor)) eligibleRemain += pe.remain;
+              }
+              if (ev.done) {
+                let need = Math.min(demand, eligibleRemain);
+                for (const pe of poolEntries) {
+                  if (need <= 0) break;
+                  if (!isPurchaseEligible(pe.bill_date_bj, myAnchor)) continue;
+                  const take = Math.min(pe.remain, need);
+                  pe.remain -= take; need -= take;
+                }
+                perReport[String(r.id)] = { terminal: true, eligible_pool: eligibleRemain, deductible: demand, gap: 0 };
+                continue;
+              }
+              if (blocked) {
+                perReport[String(r.id)] = { eligible_pool: 0, deductible: 0, gap: demand, fifo_blocked: true };
+                continue;
+              }
+              if (eligibleRemain >= demand) {
+                let need = demand;
+                for (const pe of poolEntries) {
+                  if (need <= 0) break;
+                  if (!isPurchaseEligible(pe.bill_date_bj, myAnchor)) continue;
+                  const take = Math.min(pe.remain, need);
+                  pe.remain -= take; need -= take;
+                }
+                perReport[String(r.id)] = { eligible_pool: eligibleRemain, deductible: demand, gap: 0 };
+              } else {
+                perReport[String(r.id)] = { eligible_pool: eligibleRemain, deductible: eligibleRemain, gap: demand - eligibleRemain, fifo_blocked: true };
+                blocked = true;
+              }
+            }
+          }
+          // 终态单（已配送等）不参与 FIFO 事件，直接按"已满足"展示
+          for (const t of targets || []) {
+            const k = String(t.id);
+            if (perReport[k]) continue;
+            const demand = Number(t.demand_quantity) || 0;
+            perReport[k] = ['已配送', '已完成', '已关闭', '厂家断货'].includes(t.replenish_status || '')
+              ? { terminal: true, eligible_pool: null, deductible: demand, gap: 0 }
+              : { eligible_pool: 0, deductible: 0, gap: demand };
+          }
+          result = { perReport };
+        } catch (e: any) {
+          result = { success: false, error: e?.message || String(e) };
         } finally { releasePool(pool); }
         break;
       }
@@ -7615,12 +7991,19 @@ serve(async (req) => {
         }
         
         // 3. 重新插入备份记录（恢复原始状态）
+        //    连点防重：走同一套幂等 —— 确定性请求号 + duplicate_confirmed=true
+        //    （恢复是人工显式动作，跳过 5 秒自动合并与 30 天弹窗拦截，否则历史重复行恢复不回来）
         let insertedCount = 0;
         const insertBatchSize = 200;
         for (let i = 0; i < backup_reports.length; i += insertBatchSize) {
-          const batch = backup_reports.slice(i, i + insertBatchSize);
-          const { error: insErr } = await supabase.from("reports").insert(batch);
-          if (!insErr) insertedCount += batch.length;
+          const batch = backup_reports.slice(i, i + insertBatchSize).map((r: any) => ({
+            ...r,
+            client_request_id: r.client_request_id || restoreRequestId(r.id),
+            duplicate_confirmed: true,
+          }));
+          const { data: insData, error: insErr } = await supabase.from("reports").insert(batch).select("id");
+          if (!insErr) insertedCount += (insData || []).length;
+          else console.error("[restore_reports] 插入失败:", insErr.message);
         }
         
         // 4. 统计：新增记录 = 当前总数（备份已插入） - 备份插入数 - （原始 - 删除重叠）
@@ -7669,3 +8052,4 @@ serve(async (req) => {
     });
   }
 });
+

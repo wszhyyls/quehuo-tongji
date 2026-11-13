@@ -19,3 +19,7 @@ __pycache__/
 # 临时
 .wrangler/
 *.tmp
+
+# 发布产物（安装包 exe 及配套 blockmap，由打包脚本在本地放入 deploy/releases，不进仓库）
+deploy/releases/*.exe
+deploy/releases/*.exe.blockmap
