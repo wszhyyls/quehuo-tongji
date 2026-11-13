@@ -101,9 +101,9 @@ function getStoreDeviceLimit(storeId) {
 
 // ========== 补货状态定义（全局唯一）v4.2==========
 // 包含所有可能的实际值：中间态 + 终态
-var ORDER_STATUSES = ['待处理', '已订购', '待付款', '已到货', '已完成', '已配送', '已关闭', '厂家断货'];
+var ORDER_STATUSES = ['待处理', '已订购', '待付款', '已完成', '已配送', '已关闭', '厂家断货'];
 window.isCompletedStatus = function(status) {
-    // "已到货" 不算完成（仓库有货但还没到门店，仍需关注）
+    // 2026-11-13 下线"已到货"（采购满足即已完成/已入库，配送满足即已配送）
     // "已关闭" 是 90 天超期自动关闭，也是终态，不计入待处理汇总
     // "已配送" 是配送到店数量 ≥ 需求数量，也是终态
     return status === '已完成' || status === '厂家断货' || status === '已关闭' || status === '已配送';
@@ -122,7 +122,6 @@ var STATUS_BADGE_CLASS = {
     '待处理': 'replenish-pending',
     '配货中': 'replenish-in-transit', 
     '已订购': 'replenish-ordered',
-    '已到货': 'replenish-arrived',
     '已完成': 'replenish-completed',
     '已配送': 'replenish-completed',
     '待付款': 'replenish-payment',
@@ -506,6 +505,9 @@ function callEdgeFunction(action, params, options) {
                 var err = new Error(errMsg);
                 if (body.conn_timeout === true) err._connTimeout = true;
                 err._status = resp.status;
+                // 连点防重：把结构化响应体带上，供调用方判断 409 DUPLICATE_OPEN_REPORT
+                err._body = body;
+                err._code = body.code || '';
                 throw err;
             });
         }

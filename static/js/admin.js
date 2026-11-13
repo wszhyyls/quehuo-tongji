@@ -38,6 +38,58 @@ var orderStatusCache = {}; // 入库/配送状态缓存 { buyMap:{}, sendMap:{},
     } catch(e) {}
 })();
 var supplierSearchKeyword = ''; // 供货商关键字模糊搜索
+// ★ 2026-11-12 展示层缓存：按 report 的配送量与可抵扣/缺口缓存，key = String(report_id)
+var reportTransitMap = {};   // 每条上报自己的 D（get_realtime_transit report_ids）
+var reportFifoMap = {};      // 每条上报自己的 可抵扣/缺口（get_report_fifo_detail，只读）
+
+// ★ 2026-11-12：批量 D 分片查询
+// 之前把 1700+ 条 report 一次性丢给 get_realtime_transit，实测要 40s+，紧贴 45s 超时线；
+// 超时后整批 values 为空 → 明细/列表的"已配送"全部显示 "-"。分片后每片 200 条，稳定在几秒内。
+function fetchTransitValuesChunked(ids, chunkSize, timeoutMs) {
+    var uniq = [];
+    (ids || []).forEach(function(id) {
+        var n = Number(id);
+        if (n > 0 && uniq.indexOf(n) === -1) uniq.push(n);
+    });
+    var out = {};
+    if (uniq.length === 0) return Promise.resolve(out);
+    var size = chunkSize || 200;
+    var tasks = [];
+    for (var i = 0; i < uniq.length; i += size) {
+        (function(chunk) {
+            tasks.push(callEdgeFunction('get_realtime_transit', { report_ids: chunk }, { timeout: timeoutMs || 45000, maxRetries: 0 })
+                .then(function(resp) {
+                    var vals = (resp && resp.success && resp.data && resp.data.values) ? resp.data.values : {};
+                    for (var k in vals) { if (vals[k] !== undefined && vals[k] !== null) out[String(k)] = Number(vals[k]) || 0; }
+                }).catch(function(e) { console.warn('[D] 分片查询失败(' + chunk.length + '条):', e && e.message); }));
+        })(uniq.slice(i, i + size));
+    }
+    return Promise.all(tasks).then(function() { return out; });
+}
+
+// 按单可抵扣/缺口（只读）分片查询，合并 perReport
+function fetchFifoDetailChunked(ids, chunkSize, timeoutMs) {
+    var uniq = [];
+    (ids || []).forEach(function(id) {
+        var n = Number(id);
+        if (n > 0 && uniq.indexOf(n) === -1) uniq.push(n);
+    });
+    if (uniq.length === 0) return Promise.resolve({});
+    var size = chunkSize || 200;
+    var tasks = [];
+    for (var i = 0; i < uniq.length; i += size) {
+        (function(chunk) {
+            tasks.push(callEdgeFunction('get_report_fifo_detail', { report_ids: chunk }, { timeout: timeoutMs || 45000, maxRetries: 0 })
+                .then(function(_fr) {
+                    if (_fr && _fr.success && _fr.data && _fr.data.perReport) {
+                        var _pr = _fr.data.perReport;
+                        for (var _k in _pr) reportFifoMap[String(_k)] = _pr[_k];
+                    }
+                }).catch(function(e) { console.warn('[FIFO] 分片查询失败(' + chunk.length + '条):', e && e.message); }));
+        })(uniq.slice(i, i + size));
+    }
+    return Promise.all(tasks).then(function() { return reportFifoMap; });
+}
 
 var themes = ['purple', 'blue', 'green', 'dark', 'orange'];
 var themeLabels = { purple: '💜 紫韵', blue: '🌊 海蓝', green: '🌿 翠绿', dark: '🌙 暗夜', orange: '🌅 暖橙' };
@@ -258,7 +310,8 @@ function applyHideCompletedFilter() {
     var rows = document.querySelectorAll('#detailTbody tr');
     rows.forEach(function(row) {
         var status = row.getAttribute('data-row-status');
-        row.style.display = (cb.checked && status === 'completed') ? 'none' : '';
+        var satisfied = row.getAttribute('data-satisfied') === '1';
+        row.style.display = ((cb.checked && status === 'completed') || satisfied) ? 'none' : '';
     });
 }
 
@@ -283,7 +336,7 @@ async function fetchStatusChangeLog(productCode) {
         });
     } catch(e) { tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--text-muted);">查询出错</td></tr>'; }
 }
-function getBadgeClass(status) { var m = { '待处理':'pending','已订购':'ordered','已到货':'arrived','已完成':'completed','已配送':'completed','待付款':'payment','厂家断货':'outstock' }; return m[status] || 'text'; }
+function getBadgeClass(status) { var m = { '待处理':'pending','已订购':'ordered','已完成':'completed','已配送':'completed','待付款':'payment','厂家断货':'outstock' }; return m[status] || 'text'; }
 
 // 订货管理弹窗
 document.getElementById('orderModalClose').addEventListener('click', function() { document.getElementById('orderModal').classList.remove('show'); });
@@ -942,12 +995,14 @@ async function loadSummary(keepFilters) {
                     if (!target[mapKey].status_remark && r.status_remark) target[mapKey].status_remark = r.status_remark;
                     target[mapKey].total_demand += r.demand_quantity;
                     if (!target[mapKey].stores[r.store_id]) {
-                        target[mapKey].stores[r.store_id] = { stock:0, transit:0, demand:0, urgency_level:r.urgency_level||'普通', replenish_status:r.replenish_status||'待处理', reporter:ri, report_time:r.created_at, _report_count:0, _report_ids: [] };
+                        target[mapKey].stores[r.store_id] = { stock:0, transit:0, demand:0, urgency_level:r.urgency_level||'普通', replenish_status:r.replenish_status||'待处理', reporter:ri, report_time:r.created_at, _report_count:0, _report_ids: [], _reports: [] };
                     }
                     var ss = target[mapKey].stores[r.store_id];
                     ss.demand += r.demand_quantity;
                     ss._report_count += 1;
                     if (r.id && ss._report_ids.indexOf(r.id) === -1) ss._report_ids.push(r.id);
+                    // ★ v5.15.17：保留每条上报的原始字段，明细弹窗按单展开用
+                    ss._reports.push({ id: r.id, demand: r.demand_quantity||0, stock: r.current_stock||0, created_at: r.created_at||'', reporter: ri, status: rs });
                     if ((r.created_at||'') >= (ss.report_time||'')) {
                         ss.stock = r.current_stock;
                     ss.transit = r.in_transit;
@@ -1072,9 +1127,12 @@ async function loadSummary(keepFilters) {
             });
             if (reportIds.length > 0) {
                 console.log('[v5.15.14] 后台批量查询 D 值（report_ids），' + reportIds.length + ' 条');
-                callEdgeFunction('get_realtime_transit', { report_ids: reportIds }, { timeout: REQ_TIMEOUT, maxRetries: 1 }).then(function(_batchResp) {
-                    if (!_batchResp || !_batchResp.success || !_batchResp.data || !_batchResp.data.values) return;
-                    var vals = _batchResp.data.values;
+                fetchTransitValuesChunked(reportIds, 200, REQ_TIMEOUT).then(function(vals) {
+                    if (!vals || Object.keys(vals).length === 0) { console.warn('[v5.15.14] 批量 D 无结果，跳过本轮渲染'); return; }
+                    // ★ v5.15.17：按 report 存一份 D，明细弹窗/悬浮窗按单读
+                    for (var _rk in vals) {
+                        if (vals[_rk] !== undefined && vals[_rk] !== null) reportTransitMap[String(_rk)] = Number(vals[_rk]) || 0;
+                    }
                     // ① 缺货汇总：同一 (商品,门店) 的多条 report 的 D 相加，写回 stores[sid].transit
                     summaryData.shortage_by_product.forEach(function(p) {
                         for (var sid in p.stores) {
@@ -1097,10 +1155,45 @@ async function loadSummary(keepFilters) {
                         }
                     });
                     // ③ 统一判定入口：已入库(已完成) → 已完成(已配送)
-                    _autoUpgradeCompletedRows();
-                    renderSummaryPage();
-                    try { renderCompletedSection(); } catch(e) {}
-                    console.log('[v5.15.14] 后台合并配送量成功 ' + reportIds.length + ' 条');
+                    // ★ v5.15.17：先按 report 取"本单可抵扣/缺口"（只读，展示层用），再渲染
+                    var _finishRender = function() {
+                        _autoUpgradeCompletedRows();
+                        renderSummaryPage();
+                        try { renderCompletedSection(); } catch(e) {}
+                        console.log('[v5.15.14] 后台合并配送量成功 ' + reportIds.length + ' 条');
+                    };
+                    // ★ 2026-11-12：配送已满足的非终态单自动归档（D ≥ 本单需求 → 已配送，离开订购列表）
+                    //   只发本次页面生命周期内没发过的 id，避免失败时反复触发
+                    var _tried = window._autoDeliverTried || (window._autoDeliverTried = {});
+                    var _satisfiedIds = [];
+                    summaryData.shortage_by_product.forEach(function(p) {
+                        for (var sid in p.stores) {
+                            (p.stores[sid]._reports || []).forEach(function(rr) {
+                                var dv = vals[String(rr.id)];
+                                if (dv === undefined || dv === null) return;
+                                if (!(Number(rr.demand) > 0 && Number(dv) >= Number(rr.demand))) return;
+                                var key = String(rr.id);
+                                if (_tried[key]) return;
+                                _tried[key] = 1;
+                                _satisfiedIds.push(Number(rr.id));
+                            });
+                        }
+                    });
+                    var _autoDeliver = function() {
+                        if (_satisfiedIds.length === 0) return Promise.resolve(false);
+                        return callEdgeFunction('auto_deliver_satisfied', { report_ids: _satisfiedIds, dry_run: false, operator: (user && (user.username || user.name)) || '管理员' }, { timeout: REQ_TIMEOUT, maxRetries: 0 })
+                            .then(function(r) {
+                                var n = (r && r.data && r.data.updated) || 0;
+                                if (n > 0) console.log('[auto-deliver] 配送满足归档 ' + n + ' 条');
+                                return n > 0;
+                            }).catch(function(e) { console.warn('[auto-deliver] 归档失败:', e && e.message); return false; });
+                    };
+                    fetchFifoDetailChunked(reportIds, 200, REQ_TIMEOUT)
+                        .then(_autoDeliver)
+                        .then(function(flipped) {
+                            if (flipped) { loadSummary(true); return; } // 已归档 → 重新拉列表，让这张单进「已完成」
+                            _finishRender();
+                        });
                 }).catch(function(e) { console.warn('[v5.15.14] 后台批量配送查询超时/异常:', e?.message); });
             }
             if (!_hasMergedWH) { console.log('[v30] 独立调用 refreshWarehouseStock'); refreshWarehouseStock(); }
@@ -1201,13 +1294,22 @@ function renderSummaryPage() {
                        : effectiveAvailable === whOnly && whOnly > efPurchase ? '仓库库存('+whOnly+')'
                        : (effectiveAvailable === 0 ? '无' : '两者相等('+effectiveAvailable+')');
         var storeCount = 0; for (var _sc in p.stores) { if (p.stores[_sc].demand) storeCount++; }
-        var demandTooltip = '本商品共 ' + storeCount + ' 家门店上报\n' +
-            '总需求：' + totalDemandRaw + '\n' +
-            (hasDeductible
-                ? '可抵扣：' + effectiveAvailable + '（取大值，来源：' + deductSrc + '）\n'
-                : '可抵扣：0（仓库无货，采购入库无可配）\n') +
-            '  有效入库总量：' + efPurchase + ' | FIFO剩余：' + poolRemain + ' | 仓库库存：' + whOnly + '\n' +
-            '缺口：' + realPurchaseNeed;
+        // ★ v5.15.17：悬浮窗只保留"本单"口径（总需求/可抵扣/缺口），不再显示 FIFO 剩余
+        var _repList = [];
+        for (var _sidR in p.stores) {
+            (p.stores[_sidR]._reports || []).forEach(function(rr) { _repList.push(rr); });
+        }
+        _repList.sort(function(a, b) { return (a.created_at || '').localeCompare(b.created_at || ''); });
+        var _repLines = _repList.map(function(rr) {
+            var f = reportFifoMap[String(rr.id)];
+            var bj = toBjDate(rr.created_at) || '-';
+            var ded = f && f.deductible !== null && f.deductible !== undefined ? f.deductible : '-';
+            var gp = f && f.gap !== null && f.gap !== undefined ? f.gap : '-';
+            return '本单 ' + bj + '：总需求 ' + rr.demand + ' | 可抵扣 ' + ded + ' | 缺口 ' + gp;
+        });
+        var demandTooltip = '本商品 ' + storeCount + ' 家门店 / ' + _repList.length + ' 条上报\n' +
+            (_repLines.length > 0 ? _repLines.join('\n') + '\n' : '本单 总需求 ' + totalDemandRaw + ' | 可抵扣 ' + effectiveAvailable + ' | 缺口 ' + realPurchaseNeed + '\n') +
+            '合计缺口：' + realPurchaseNeed;
         // v5.15.7 ★ 主显示：只显示缺口一个数字
         //   缺口>0 且有可抵扣 → 红色（说明本来可以顶掉一部分还是有缺）
         //   缺口>0 但无可抵扣 → 黑色（纯粹没货）
@@ -1949,23 +2051,42 @@ window.showShortageDetail = function(idx, fromCompleted) {
     var tbody = document.getElementById('detailTbody'); tbody.innerHTML = '';
     var sns = summaryData.overview.stores, phoneToStore = { '15305479520':'wszhyy02' };
     function gsn(rid) { var mi = phoneToStore[rid]||rid; return sns[mi]||rid; }
-    var sa = []; for (var sid in p.stores) {
+    // ★ v5.15.17：明细改成"每条上报一行"，同门店多条上报不再合并
+    //   saStore = 门店级聚合（仅用于原有自动转入判定，保持原行为不变）
+    //   sa      = 每条 report 一行（日期/需求/已配送/可抵扣/缺口 全按本单算）
+    var saStore = [];
+    var sa = [];
+    for (var sid in p.stores) {
         var s = p.stores[sid];
-        // ★ 5.15.15：已入库明细必须读列表同一份 D（completedTransitMap[report_id]），
-        //   reports.in_transit 在 D 方案后不再更新（恒为 0），直接读会导致明细显示 0
-        var _rid = (s._report_id !== undefined && s._report_id !== null) ? s._report_id : p._report_id;
-        var _tv = s.transit;
+        var _storeRid = (s._report_id !== undefined && s._report_id !== null) ? s._report_id : p._report_id;
+        var _aggTv = s.transit;
         if (fromCompleted) {
-            _tv = (_rid !== undefined && _rid !== null && completedTransitMap[String(_rid)] !== undefined)
-                ? completedTransitMap[String(_rid)] : null; // null → 先显示"-"，补查到再回填
+            _aggTv = (_storeRid !== undefined && _storeRid !== null && completedTransitMap[String(_storeRid)] !== undefined)
+                ? completedTransitMap[String(_storeRid)] : null;
         }
-        sa.push({ sid:sid, name:gsn(sid), stock:s.stock, transit:_tv, demand:s.demand, report_time:s.report_time||'', reporter:s.reporter||'', report_id:_rid });
+        saStore.push({ sid:sid, name:gsn(sid), stock:s.stock, transit:_aggTv, demand:s.demand, report_time:s.report_time||'', reporter:s.reporter||'', report_id:_storeRid });
+
+        var _reps = (s._reports && s._reports.length > 0) ? s._reports
+            : [{ id:_storeRid, demand:s.demand, stock:s.stock, created_at:s.report_time||'', reporter:s.reporter||'', status:s.replenish_status||'' }];
+        _reps.forEach(function(rr) {
+            var rid = rr.id;
+            var tv = null;
+            if (rid !== undefined && rid !== null && reportTransitMap[String(rid)] !== undefined) {
+                tv = reportTransitMap[String(rid)];
+            } else if (rid !== undefined && rid !== null && completedTransitMap[String(rid)] !== undefined) {
+                tv = completedTransitMap[String(rid)];
+            } else if (_reps.length === 1 && s.transit !== undefined && s.transit !== null) {
+                tv = s.transit; // 该门店只有这一条上报 → 门店值即本单值
+            }
+            sa.push({ sid:sid, name:gsn(sid), stock:rr.stock, transit:tv, demand:rr.demand, report_time:rr.created_at||'', reporter:rr.reporter||'', report_id:rid, status:rr.status||'' });
+        });
     }
     sa.sort(function(a,b) { return (b.report_time||'').localeCompare(a.report_time||''); });
     // v5.15.6 ★ 同步渲染：弹窗打开时立刻写已知的 transit 数字，绝不显示"查询中..."
-    // s.transit 来自 p.stores[sid].transit —— loadSummary 的 setTimeout 批量 get_realtime_transit 已经填过
-    // 如果批量查询还没跑完，s.transit 是 undefined → 写 "-"，不要写"查询中..."
-    var _emptyStores = []; // 哪些门店需要补查
+    // v5.15.17 ★ 未命中就写 "-"（不再拿门店合计顶替单条），回来后再补查回填
+    var _emptyStores = []; // 哪些行需要补查 D
+    var _missRepIds = [];  // 哪些 report 缺可抵扣/缺口
+    var _satisfiedHidden = 0; // ★ 2026-11-12：订购明细里已满足配送、不再列出的条数
     sa.forEach(function(s) {
         var _transitVal;
         if (s.transit !== undefined && s.transit !== null) {
@@ -1973,6 +2094,12 @@ window.showShortageDetail = function(idx, fromCompleted) {
         } else {
             _transitVal = null;
             _emptyStores.push(s.sid);
+            if (s.report_id) _missRepIds.push(s.report_id);
+        }
+        // ★ 2026-11-12：订购列表的需求明细只列"还没满足"的单；本单已配送 ≥ 需求 → 不列出（会归档到已完成）
+        if (!fromCompleted && _transitVal !== null && Number(s.demand) > 0 && _transitVal >= Number(s.demand)) {
+            _satisfiedHidden++;
+            return;
         }
         var _transitCell;
         if (_transitVal !== null) {
@@ -1981,10 +2108,68 @@ window.showShortageDetail = function(idx, fromCompleted) {
         } else {
             _transitCell = '<td class="real-transit" data-store="'+safeText(s.name)+'" data-report-id="'+(s.report_id||'')+'" data-transit="" style="color:#bbb;font-weight:400;">-</td>';
         }
-        tbody.innerHTML += '<tr><td style="font-size:12px;color:#555;">'+safeText(s.report_time?new Date(s.report_time).toLocaleDateString('zh-CN'):'-')+'</td><td style="font-size:13px;">'+safeText(s.name)+'</td><td class="detail-stock" data-stock="'+safeText(s.stock)+'">'+safeText(s.stock)+'</td>'+_transitCell+'<td class="detail-status" style="text-align:center;font-size:11px;">-</td><td class="detail-demand" data-demand="'+safeText(s.demand)+'" style="font-weight:600;color:var(--primary);text-align:center;">'+safeText(s.demand)+'</td><td style="font-size:12px;color:var(--text-muted);">'+safeText(s.reporter||'-')+'</td></tr>';
+        var _f = reportFifoMap[String(s.report_id)];
+        var _dedTxt = (_f && _f.deductible !== null && _f.deductible !== undefined) ? String(_f.deductible) : '-';
+        var _gapTxt = (_f && _f.gap !== null && _f.gap !== undefined) ? String(_f.gap) : '-';
+        if (!_f && s.report_id) _missRepIds.push(s.report_id);
+        var _dedCell = '<td class="detail-deduct" data-report-id="'+(s.report_id||'')+'" style="text-align:center;font-weight:600;color:'+(_dedTxt==='-'?'#bbb':'#1565c0')+';">'+_dedTxt+'</td>';
+        var _gapCell = '<td class="detail-gap" data-report-id="'+(s.report_id||'')+'" style="text-align:center;font-weight:600;color:'+(_gapTxt==='-'?'#bbb':(Number(_gapTxt)>0?'#d32f2f':'#999'))+';">'+_gapTxt+'</td>';
+        tbody.innerHTML += '<tr data-report-id="'+(s.report_id||'')+'" data-store-original="'+safeText(s.sid)+'"><td style="font-size:12px;color:#555;">'+safeText(s.report_time?new Date(s.report_time).toLocaleDateString('zh-CN'):'-')+'</td><td style="font-size:13px;">'+safeText(s.name)+'</td><td class="detail-stock" data-stock="'+safeText(s.stock)+'">'+safeText(s.stock)+'</td>'+_transitCell+'<td class="detail-status" style="text-align:center;font-size:11px;">-</td><td class="detail-demand" data-demand="'+safeText(s.demand)+'" style="font-weight:600;color:var(--primary);text-align:center;">'+safeText(s.demand)+'</td>'+_dedCell+_gapCell+'<td style="font-size:12px;color:var(--text-muted);">'+safeText(s.reporter||'-')+'</td></tr>';
     });
+    if (tbody.children.length === 0 && _satisfiedHidden > 0) {
+        tbody.innerHTML = '<tr><td colspan="9" style="text-align:center;color:#888;padding:16px;">该商品的这些上报单配送均已满足，已归档到「已完成」</td></tr>';
+    }
     // 立刻计算状态列（因为已有 transit 数据）
     updateDetailStatusCells();
+    // ★ 2026-11-12：订购明细补查 D
+    //   页面刚打开时批量 D 可能还没回来（旧版一次性 1700+ 条调用还会超时），之前这里只补查"已入库"分支，
+    //   导致订购明细里"已配送"一直显示 "-"。这里按 report 补查，回来后回填并隐藏已满足的行。
+    if (!fromCompleted) {
+        var _sdMiss = sa.filter(function(s) { return s.report_id && reportTransitMap[String(s.report_id)] === undefined; });
+        if (_sdMiss.length > 0) {
+            fetchTransitValuesChunked(_sdMiss.map(function(s) { return s.report_id; }), 200, 45000).then(function(vals) {
+                _sdMiss.forEach(function(s) {
+                    var v = vals[String(s.report_id)];
+                    if (v === undefined) return;
+                    s.transit = v;
+                    var cell = tbody.querySelector('td.real-transit[data-report-id="' + String(s.report_id) + '"]');
+                    if (cell) { cell.setAttribute('data-transit', String(v)); cell.textContent = v; cell.style.color = v > 0 ? '#27ae60' : '#999'; cell.style.fontWeight = '600'; }
+                });
+                updateDetailStatusCells();
+                sa.forEach(function(s) {
+                    if (!s.report_id) return;
+                    var v = vals[String(s.report_id)];
+                    if (v === undefined) return;
+                    if (Number(s.demand) > 0 && Number(v) >= Number(s.demand)) {
+                        var row = tbody.querySelector('tr[data-report-id="' + String(s.report_id) + '"]');
+                        if (row) { row.setAttribute('data-satisfied', '1'); row.style.display = 'none'; }
+                    }
+                });
+            }).catch(function(e) { console.warn('[v5.15.18] 明细补查 D 失败:', e && e.message); });
+        }
+    }
+    // ★ v5.15.17：可抵扣/缺口按单补查（只读），回来按 report_id 精准回填
+    var _missUnique = _missRepIds.filter(function(v, i, arr) { return arr.indexOf(v) === i && !reportFifoMap[String(v)]; });
+    if (_missUnique.length > 0) {
+        callEdgeFunction('get_report_fifo_detail', { report_ids: _missUnique }, { timeout: 45000, maxRetries: 0 }).then(function(_fr) {
+            if (!_fr || !_fr.success || !_fr.data || !_fr.data.perReport) return;
+            var _pr = _fr.data.perReport;
+            for (var _k in _pr) reportFifoMap[String(_k)] = _pr[_k];
+            for (var _k2 in _pr) {
+                var _f2 = _pr[_k2];
+                var dCell = tbody.querySelector('td.detail-deduct[data-report-id="' + String(_k2) + '"]');
+                var gCell = tbody.querySelector('td.detail-gap[data-report-id="' + String(_k2) + '"]');
+                if (dCell && _f2.deductible !== null && _f2.deductible !== undefined) {
+                    dCell.textContent = _f2.deductible;
+                    dCell.style.color = '#1565c0';
+                }
+                if (gCell && _f2.gap !== null && _f2.gap !== undefined) {
+                    gCell.textContent = _f2.gap;
+                    gCell.style.color = Number(_f2.gap) > 0 ? '#d32f2f' : '#999';
+                }
+            }
+        }).catch(function(e) { console.warn('[v5.15.17] 明细按单可抵扣查询失败:', e?.message); });
+    }
     // ★ 5.15.15：已入库明细里 D 还没进缓存的 report，单独补查并按 report_id 精准回填
     if (fromCompleted) {
         var _miss = sa.filter(function(s) { return s.report_id && completedTransitMap[String(s.report_id)] === undefined; });
@@ -2014,7 +2199,8 @@ window.showShortageDetail = function(idx, fromCompleted) {
     function _doAutoTransfer(transitMap) {
         if (fromCompleted) return; // 已入库列表里的明细弹窗不触发
         var toComplete = [];
-        sa.forEach(function(s) {
+        // ★ v5.15.17：自动转入仍按"门店聚合"判定，行为与改动前一致（不因按单展开而新增写入）
+        saStore.forEach(function(s) {
             if (!s.sid || !p.stores[s.sid]) return;
             var tr;
             if (transitMap) {

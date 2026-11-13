@@ -755,7 +755,7 @@
 
     <!-- 明细弹窗 -->
     <div id="detailModal" class="modal">
-        <div class="modal-content detail-modal-content" style="max-width:600px;">
+        <div class="modal-content detail-modal-content" style="max-width:680px;">
             <div class="stock-modal-header">
                 <h3 id="detailTitle">需求明细</h3>
                 <button id="detailModalClose" class="btn-modal-close">×</button>
@@ -764,12 +764,12 @@
             <div style="padding:8px 16px;background:#f8f9fa;border-bottom:1px solid #e0e0e0;display:flex;align-items:center;gap:12px;font-size:12px;">
                 <label style="display:flex;align-items:center;gap:4px;cursor:pointer;color:#555;">
                     <input type="checkbox" id="detailHideCompleted" onchange="toggleHideCompleted()">
-                    <span>只看未完成门店（已配送≥需求会自动隐藏）</span>
+                    <span>只看未完成（已配送≥需求会自动隐藏）· 每条上报一行，「可抵扣 / 缺口」为本单口径</span>
                 </label>
             </div>
             <div class="stock-modal-body" style="padding:0;">
                 <table class="stock-table stock-compact-table" id="detailTable" style="font-size:13px;table-layout:fixed;width:100%;">
-                    <thead><tr><th style="width:75px;">日期</th><th style="width:90px;">门店</th><th style="width:45px;">库存</th><th style="width:55px;">已配送</th><th style="width:60px;">状态</th><th style="width:45px;">需求</th><th style="width:65px;">上报人</th></tr></thead>
+                    <thead><tr><th style="width:75px;">日期</th><th style="width:85px;">门店</th><th style="width:42px;">库存</th><th style="width:52px;">已配送</th><th style="width:58px;">状态</th><th style="width:42px;">需求</th><th style="width:52px;">可抵扣</th><th style="width:42px;">缺口</th><th style="width:60px;">上报人</th></tr></thead>
                     <tbody id="detailTbody"></tbody>
                 </table>
             </div>
@@ -965,7 +965,7 @@
     <!-- ★ 2026-11-10 修复：去掉 document.write，改成常规 <script> 标签 -->
     <!-- document.write 在 Electron 里可能因 CSP 或时序失败，导致 admin.js 完全不加载 → 所有卡片显示 0 -->
     <!-- admin.html 本身已经被 ?t=Date.now() 绕过 HTML 缓存，所以这里只要固定 ?v=603 控制 JS 版本即可 -->
-    <script src="/static/js/admin.js?v=603"></script>
+    <script src="/static/js/admin.js?v=606"></script>
 
     <!-- ========== 自愈：SW/缓存污染时自动清并重载 ========== -->
     <!-- ★ 2026-11-10 紧急修复：如果 admin.js 被 HTML 替换（308重定向+相对路径+SW缓存污染），loadSummary 会 undefined -->

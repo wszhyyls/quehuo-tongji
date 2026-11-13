@@ -1,10 +1,6 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="zh-CN" data-theme="purple">
 <head>
-    <!-- ★ v5.14 自愈：SW缓存污染清理（必须在所有script之前同步执行）-->
-    <script>
-    (function(){try{if(sessionStorage.getItem('sw_cleared_v514'))return;var dirty=false;function finish(){if(dirty){sessionStorage.setItem('sw_cleared_v514','1');location.reload(true);}}if(navigator.serviceWorker&&navigator.serviceWorker.getRegistrations){navigator.serviceWorker.getRegistrations().then(function(rs){if(rs&&rs.length){dirty=true;rs.forEach(function(r){r.unregister();});}if(window.caches&&caches.keys){return caches.keys().then(function(keys){if(keys&&keys.length){dirty=true;keys.forEach(function(k){caches.delete(k);});}});}}).then(finish).catch(finish);}else{finish();}}catch(e){}})();
-    </script>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <title>微山县众和医药连锁有限公司 药品订购系统 - 门店</title>
@@ -19,10 +15,10 @@
     <meta name="theme-color" content="#667eea">
     <!-- ============================ -->
 
-    <link rel="stylesheet" href="/static/css/style.css?v=603">
-    <script src="/static/js/supabase.min.js?v=603"></script>
-    <script src="/static/js/fuse.min.js?v=603"></script>
-    <script src="/static/js/utils.js?v=603"></script>
+    <link rel="stylesheet" href="/static/css/style.css?v=61517">
+    <script src="/static/js/supabase.min.js?v=61517"></script>
+    <script src="/static/js/fuse.min.js?v=61517"></script>
+    <script src="/static/js/utils.js?v=61517"></script>
 </head>
 <body>
     <!-- 预加载遮罩层 -->
@@ -211,7 +207,6 @@
                         <option value="">全部状态</option>
                         <option value="待处理">待处理</option>
                         <option value="已订购">已订购</option>
-                        <option value="已到货">已到货</option>
                         <option value="已完成">已入库</option>
                         <option value="待付款">待付款</option>
                         <option value="厂家断货">厂家断货</option>
@@ -310,29 +305,8 @@
         </div>
     </div>
 
-    <script src="/static/js/store.js?v=603"></script>
+    <script src="/static/js/store.js?v=61517"></script>
 
-    <!-- ========== PWA Service Worker (v5.8.1+ 完全禁用：旧 SW 缓存的旧 JS 与新代码不兼容) ========== -->
-    <script>
-      if ('serviceWorker' in navigator) {
-        // 1. 强制清理所有旧的 Service Worker 和缓存（每次刷新都清）
-        navigator.serviceWorker.getRegistrations().then(function(regs) {
-          regs.forEach(function(reg) {
-            console.log('[Cleanup] Unregistering SW:', reg.scope);
-            reg.unregister();
-          });
-        });
-        if (window.caches) {
-          caches.keys().then(function(names) {
-            names.forEach(function(name) {
-              console.log('[Cleanup] Deleting cache:', name);
-              caches.delete(name);
-            });
-          });
-        }
-        // 2. 不再注册新的 SW（避免缓存干扰正常加载；如需 PWA 离线功能后续可重新设计）
-      }
-    </script>
     <style>
         /* 预加载遮罩层样式 */
         .loading-overlay {

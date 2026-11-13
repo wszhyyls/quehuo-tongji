@@ -621,18 +621,87 @@ document.getElementById('addNewBtn').addEventListener('click', async function() 
     submitNewReport({ order_type:'新品订购', product_code:'', new_product_name:name, new_specification:spec, new_manufacturer:mfg, price_min:parseFloat(document.getElementById('priceEstimate').value)||null, price_max:parseFloat(document.getElementById('priceEstimate').value)||null, demand_quantity:qty, remark:document.getElementById('npRemark').value });
 });
 
-async function submitReport(report) {
+// ========== 连点防重（2026-11-12）==========
+var reportSubmitting = false;
+
+function genRequestId() {
+    try { if (window.crypto && window.crypto.randomUUID) return window.crypto.randomUUID(); } catch(e) {}
+    var b = new Uint8Array(16);
+    try { window.crypto.getRandomValues(b); } catch(e) { for (var i = 0; i < 16; i++) b[i] = Math.floor(Math.random() * 256); }
+    b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+    var h = '';
+    for (var j = 0; j < 16; j++) h += ('0' + b[j].toString(16)).slice(-2);
+    return h.slice(0,8) + '-' + h.slice(8,12) + '-' + h.slice(12,16) + '-' + h.slice(16,20) + '-' + h.slice(20);
+}
+
+function setReportButtonsDisabled(disabled) {
+    ['addBtn', 'addNewBtn'].forEach(function(id) {
+        var el = document.getElementById(id);
+        if (!el) return;
+        if (disabled) {
+            if (!el._origText) el._origText = el.textContent;
+            el.disabled = true;
+            el.style.opacity = '0.6';
+            el.style.cursor = 'not-allowed';
+            el.textContent = '提交中...';
+        } else {
+            el.disabled = false;
+            el.style.opacity = '';
+            el.style.cursor = '';
+            if (el._origText) el.textContent = el._origText;
+        }
+    });
+}
+
+function buildDuplicateConfirmText(d) {
+    if (!d) return '该品种 30 天内有未完成的同品种上报，是否仍要重复上报？';
+    var day = d.report_month_day || '此前';
+    if (!d.report_month_day && d.report_date) {
+        day = parseInt(d.report_date.substring(5, 7), 10) + ' 月 ' + parseInt(d.report_date.substring(8, 10), 10) + ' 日';
+    }
+    var who = d.reporter_name ? (' 由 ' + d.reporter_name) : '';
+    var qty = (d.demand_quantity !== null && d.demand_quantity !== undefined) ? (' ' + d.demand_quantity + ' 袋') : '';
+    return '该品种 ' + day + who + ' 已上报' + qty + '，当前状态「' + (d.replenish_status || '待处理') + '」。是否仍要重复上报？';
+}
+
+async function submitReport(report, opts) {
+    opts = opts || {};
+    if (reportSubmitting) return; // 连点保护：提交中直接忽略后续点击
+    reportSubmitting = true;
+    setReportButtonsDisabled(true);
+    var clientRequestId = opts.clientRequestId || genRequestId(); // 重试/确认复用同一个请求号
+    var needConfirm = false, dupInfo = null;
     try {
-        var obj = { order_type: report.order_type, store_id: user.store_id, store_name: user.store_name, replenish_status: '待处理' };
+        var obj = { order_type: report.order_type, store_id: user.store_id, store_name: user.store_name, replenish_status: '待处理', client_request_id: clientRequestId };
         var rpt = getSelectedReporter();
         if (rpt) { obj.reporter_id = rpt.id; obj.reporter_phone = rpt.phone; obj.reporter_name = rpt.name || rpt.phone; }
         else if (user.is_employee) { obj.reporter_id = user.id; obj.reporter_phone = user.employee_phone; obj.reporter_name = user.employee_name || user.employee_phone; }
         Object.assign(obj, report.order_type === '缺货订购' ? { product_code:report.product_code, product_name:report.product_name, specification:report.specification, manufacturer:report.manufacturer, current_stock:report.current_stock, in_transit:report.in_transit, dc_stock:report.dc_stock, standard_stock:report.standard_stock, shortage_quantity:report.shortage_quantity, demand_quantity:report.demand_quantity, urgency_level:report.urgency_level, remark:report.remark } : { product_code:report.product_code, new_product_name:report.new_product_name, new_specification:report.new_specification, new_manufacturer:report.new_manufacturer, price_min:report.price_min, price_max:report.price_max, demand_quantity:report.demand_quantity, remark:report.remark });
+        if (opts.duplicateConfirmed) obj.duplicate_confirmed = true;
         var result = await callEdgeFunction('insert_report', obj);
         if (!result.success) { var e = new Error(result.error || '上报失败'); e._connTimeout = result._connTimeout || false; throw e; }
-        showToast('上报成功！', 'success');
+        var rd = result.data || null;
+        if (rd && typeof rd === 'object' && rd.deduped) showToast(rd.message || '上报成功，已合并为已有的那条上报', 'success');
+        else showToast('上报成功！', 'success');
         resetForm(); historyLastLoad = 0; loadHistory();
-    } catch(err) { logError('上报失败', err); showAlert('上报失败：' + friendlyErrorClient(err.message, err._connTimeout)); }
+    } catch(err) {
+        if (err._code === 'DUPLICATE_OPEN_REPORT' && !opts.duplicateConfirmed) {
+            needConfirm = true;
+            dupInfo = (err._body && err._body.duplicate) || null;
+        } else {
+            logError('上报失败', err);
+            showAlert('上报失败：' + friendlyErrorClient(err.message, err._connTimeout));
+        }
+    } finally {
+        reportSubmitting = false;
+        setReportButtonsDisabled(false);
+    }
+    // 30 天内已有未终态单：二次确认后才写第二条；选「否」什么都不写
+    if (needConfirm) {
+        if (confirm(buildDuplicateConfirmText(dupInfo))) {
+            submitReport(report, { clientRequestId: clientRequestId, duplicateConfirmed: true });
+        }
+    }
 }
 async function submitNewReport(report) { submitReport(report); }
 
