@@ -12,6 +12,20 @@ Thumbs.db
 打包完成说明.md
 sync_data.py
 
+# 归档/备份（误提交的 AI 对话历史，含 SQL Server sa 密码等敏感信息）
+archive/
+*archive*/
+history_*.md
+备份/
+backup/
+
+# 二进制产物/临时文件（不要进仓库）
+*.bin
+*.bas
+*.cls
+*.frm
+*.vb
+
 # Python
 __pycache__/
 *.pyc
